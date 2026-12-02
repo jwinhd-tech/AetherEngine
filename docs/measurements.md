@@ -407,6 +407,19 @@ Samples were taken at the start position and, for the comparison below, at the m
 - With an MPEG-2 decode in the same process, the totals move by up to 0.6 ms from run to run, because the decoder's threads are counted too. The raw-input runs above repeat within 0.1 ms after the first.
 - Not measured on an Apple TV yet.
 
+### Whole frames in interlaced flags (branch `exact-heights`, 2026-12-02)
+
+`idet` over six 6 s samples (8 to 88% of the title) of one file per film or per show and season, 146 groups covering 1,154 files a Jellyfin library labels interlaced:
+
+| What the frames are | Files | `idet` interlaced share |
+| --- | --- | --- |
+| Whole frames in interlaced flags (PsF, 1080i25 film, wrong flags) | 199 | 0% in all but two groups (2%, 1%) |
+| Hard telecine | 320 | high, with 10 to 45% repeated fields |
+| Interlaced video, or field-blended standards conversions | 456 | about 100%, repeated fields about 0% |
+| Mostly whole frames with interlaced stretches | 4 groups | 10 to 20% |
+
+Inserts spread through a title showed in the samples (a camcorder feature 79%, a docudrama 28%). A short one between samples would not, which is why the verdict never takes the deinterlacer out of the path. A 23.976 fps PsF film deinterlaced at field rate read 49.10 fps with 2,837 frames dropped on a 23.976 Hz display.
+
 ## Engine architecture
 
 Measurements behind [architecture.md](architecture.md), [architecture-native.md](architecture-native.md) and [architecture-software.md](architecture-software.md).

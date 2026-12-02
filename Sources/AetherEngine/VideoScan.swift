@@ -39,16 +39,22 @@ public struct VideoDeinterlace: Sendable, Equatable {
     public let inverseTelecine: Bool
     /// AE#1108: `fieldmatch` and `decimate` run on the GPU (`fieldmatch_videotoolbox`,
     /// `decimate_videotoolbox`) rather than on the CPU ahead of the upload. Only ever true together
-    /// with `inverseTelecine` and `isHardware`. The output is the same either way, only the cost moves.
+    /// with `inverseTelecine` or `matchesFields` and `isHardware`. The output is the same either way,
+    /// only the cost moves.
     public let inverseTelecineIsHardware: Bool
+    /// Branch `exact-heights`: the graph matches fields (`fieldmatch`) in front of `filter` without
+    /// `decimate`, for whole frames carried in interlaced flags (a `progressive` sample). The frames keep
+    /// the stream's rate, `fieldRate` is `.frame`, and `filter` touches only a frame left combed.
+    public let matchesFields: Bool
 
     public init(filter: String, isHardware: Bool, fieldRate: DeinterlaceFieldRate, inverseTelecine: Bool = false,
-                inverseTelecineIsHardware: Bool = false) {
+                inverseTelecineIsHardware: Bool = false, matchesFields: Bool = false) {
         self.filter = filter
         self.isHardware = isHardware
         self.fieldRate = fieldRate
         self.inverseTelecine = inverseTelecine
-        self.inverseTelecineIsHardware = inverseTelecine && isHardware && inverseTelecineIsHardware
+        self.matchesFields = matchesFields && !inverseTelecine
+        self.inverseTelecineIsHardware = (inverseTelecine || self.matchesFields) && isHardware && inverseTelecineIsHardware
     }
 
     /// Frames the deinterlacer emits per frame it takes in. Under `inverseTelecine` the graph then
@@ -56,7 +62,7 @@ public struct VideoDeinterlace: Sendable, Equatable {
     public var outputFramesPerSourceFrame: Int { fieldRate == .field ? 2 : 1 }
 
     /// Multiply `sourceVideoFrameRate` by it for the rate the frames come out at: 2 at field rate,
-    /// 1 at frame rate, 0.8 under inverse telecine.
+    /// 1 at frame rate (matched fields included), 0.8 under inverse telecine.
     public var outputFrameRateFactor: Double { inverseTelecine ? 0.8 : Double(outputFramesPerSourceFrame) }
 }
 

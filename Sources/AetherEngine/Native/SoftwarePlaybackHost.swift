@@ -1595,9 +1595,11 @@ final class SoftwarePlaybackHost {
         }
 
         // #853: an inverse telecine graph declares the stream's rate (decimate needs one); taken here,
-        // where the stream is, so the loader does not have to read it.
+        // where the stream is, so the loader does not have to read it. Branch `exact-heights`: the frames'
+        // own rate when the container declared the field rate.
         if deinterlaceConfig.inverseTelecine {
-            deinterlaceConfig.sourceFrameRate = DeinterlaceConfig.SourceFrameRate(stream: vStream)
+            deinterlaceConfig.sourceFrameRate = deinterlaceConfig.contentFrameRate
+                ?? DeinterlaceConfig.SourceFrameRate(stream: vStream)
         }
         // Applied here (not init) so it also covers a decoder replaced above.
         (videoDecoder as? SoftwareVideoDecoder)?.deinterlaceConfig = deinterlaceConfig
@@ -1637,7 +1639,9 @@ final class SoftwarePlaybackHost {
         // interval the picture stages have per frame.
         let stagedFrameRate = deinterlaceConfig.inverseTelecine
             ? deinterlaceConfig.sourceFrameRate.framesPerSecond.map { $0 * 0.8 }
-            : AetherEngine.detectFrameRate(stream: vStream)
+            : deinterlaceConfig.matchesFields
+                ? (deinterlaceConfig.contentFrameRate?.framesPerSecond ?? AetherEngine.detectFrameRate(stream: vStream))
+                : AetherEngine.detectFrameRate(stream: vStream)
         let onFrame = upscaledFrameHandler(baseOnFrame, decoder: videoDecoder, frameRate: stagedFrameRate)
         Self.prepareForPlayback(videoDecoder)
 

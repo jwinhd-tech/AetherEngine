@@ -28,12 +28,39 @@ struct TelecineCadenceProbeTests {
         #expect(gate(.off) == .skip("LoadOptions.inverseTelecine is .off"))
         guard case .skip = gate(live: true) else { Issue.record("live is excluded"); return }
         guard case .skip = gate(seekable: false) else { Issue.record("a sample needs a rewind"); return }
-        guard case .skip = gate(rate: 25) else { Issue.record("PAL 2:2 is a follow-up"); return }
-        guard case .skip = gate(rate: 59.94) else { Issue.record("not a frame rate 3:2 film lands on"); return }
-        guard case .skip = gate(height: 1080) else { Issue.record(".auto is SD only"); return }
         guard case .skip = gate(order: AV_FIELD_PROGRESSIVE) else { Issue.record("declared progressive"); return }
-        guard case .skip = gate(codec: AV_CODEC_ID_VC1) else { Issue.record(".auto is MPEG-2 only"); return }
-        guard case .skip = gate(codec: AV_CODEC_ID_H264) else { Issue.record("H.264 can route native"); return }
+    }
+
+    @Test("whole frames in interlaced flags are sampled too: PAL and film rates, HD, H.264 and VC-1")
+    func gateReadsWholeFramesInInterlacedFlags() {
+        #expect(gate(rate: 25) == .sample, "1080i25 carriage of film, PAL 2:2")
+        #expect(gate(rate: 24000.0 / 1001.0, height: 1080) == .sample, "a PsF Blu-ray")
+        #expect(gate(rate: 24) == .sample)
+        #expect(gate(height: 1080) == .sample, "HD as well as SD")
+        #expect(gate(codec: AV_CODEC_ID_VC1, height: 1080) == .sample)
+        #expect(gate(codec: AV_CODEC_ID_H264, order: AV_FIELD_TT, height: 1080) == .sample,
+                "H.264 declared interlaced routes to the software path")
+        guard case .skip = gate(codec: AV_CODEC_ID_H264, order: AV_FIELD_UNKNOWN) else {
+            Issue.record("H.264 without a declared interlaced order can route native"); return
+        }
+        guard case .skip = gate(codec: AV_CODEC_ID_HEVC) else { Issue.record("HEVC routes native"); return }
+        guard case .skip = gate(rate: 12) else { Issue.record("not a film or video rate"); return }
+    }
+
+    @Test("a declared field rate is read as the frames' rate")
+    func gateHalvesADeclaredFieldRate() {
+        #expect(TelecineCadenceProbe.contentFrameRate(60000.0 / 1001.0) == 30000.0 / 1001.0)
+        #expect(TelecineCadenceProbe.contentFrameRate(50) == 25)
+        #expect(TelecineCadenceProbe.contentFrameRate(25) == 25)
+        #expect(gate(rate: 19001.0 / 317.0) == .sample, "Matroska's 59.94 default duration")
+        #expect(gate(rate: 50, height: 1080) == .sample)
+        #expect(gate(.force, rate: 60000.0 / 1001.0) == .force)
+        #expect(AetherEngine.sessionContentRate(declared: 50) == 25)
+        #expect(AetherEngine.sessionContentRate(declared: 25) == nil, "the declared rate is the frames' own")
+        let film = AetherEngine.presentationFrameRate(source: 60000.0 / 1001.0, inverseTelecine: true,
+                                                      contentRate: 30000.0 / 1001.0)
+        #expect(FrameRateSnap.snap(film ?? 0) == 23.976)
+        #expect(AetherEngine.presentationFrameRate(source: 50, inverseTelecine: false, contentRate: 25) == 25)
     }
 
     @Test("force skips the sample, but never on a codec that can route native or a non-NTSC rate")
@@ -75,6 +102,54 @@ struct TelecineCadenceProbeTests {
         #expect(e.progressiveShare > 0.95, "\(e)")
         #expect(e.cadenceShare > 0.9, "\(e)")
         #expect(analyzer.finalDecision().0 == .film)
+    }
+
+    // MARK: - The progressive decision (branch exact-heights)
+
+    private func analyzer(_ samples: [TelecineCadenceAnalyzer.Sample]) -> TelecineCadenceAnalyzer {
+        var a = TelecineCadenceAnalyzer()
+        for s in samples { a.append(s) }
+        return a
+    }
+
+    @Test("whole frames that move and never repeat decide progressive")
+    func wholeFramesDecideProgressive() {
+        let samples = (0..<120).map { i in
+            TelecineCadenceAnalyzer.Sample(fieldClass: .progressive, difference: i == 0 ? nil : 12 + Double(i % 7))
+        }
+        let a = analyzer(samples)
+        #expect(a.adaptiveDecision()?.0 == .progressive)
+        #expect(a.finalDecision().0 == .progressive)
+    }
+
+    @Test("interlaced video whose still stretches read progressive never decides progressive")
+    func stillStretchesOfVideoAreNotWholeFrames() {
+        // Mostly still (progressive, below the moving floor), and combed wherever it moves.
+        let samples = (0..<200).map { i in
+            i % 10 < 8 ? TelecineCadenceAnalyzer.Sample(fieldClass: .progressive, difference: 0.5)
+                : TelecineCadenceAnalyzer.Sample(fieldClass: .interlaced, difference: 20)
+        }
+        let a = analyzer(samples)
+        #expect(a.adaptiveDecision()?.0 != .progressive)
+        #expect(a.finalDecision().0 != .progressive)
+    }
+
+    @Test("progressive pictures with too little motion keep the deinterlacer")
+    func stillProgressiveIsUndecided() {
+        let samples = (0..<120).map { _ in TelecineCadenceAnalyzer.Sample(fieldClass: .progressive, difference: 2) }
+        guard case .undecided = analyzer(samples).finalDecision().0 else {
+            Issue.record("a still sample cannot tell whole frames from still video"); return
+        }
+    }
+
+    @Test("matched 3:2 film is still film, not progressive")
+    func filmIsNotProgressive() {
+        let samples = (0..<150).map { i in
+            TelecineCadenceAnalyzer.Sample(fieldClass: .progressive, difference: i == 0 ? nil : (i % 5 == 2 ? 0.2 : 15))
+        }
+        let a = analyzer(samples)
+        #expect(a.adaptiveDecision()?.0 == .film)
+        #expect(a.finalDecision().0 == .film)
     }
 
     @Test("interlaced video samples combed with no cadence")

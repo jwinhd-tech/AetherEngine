@@ -2273,7 +2273,11 @@ extension AetherEngine {
         host.deinterlaceConfig = DeinterlaceConfig(
             mode: loadedOptions.deinterlaceMode,
             fieldRate: loadedOptions.deinterlaceFieldRate,
-            inverseTelecine: inverseTelecine
+            inverseTelecine: inverseTelecine,
+            // Branch `exact-heights`: the session's matched-fields decision and its frames' own rate, kept
+            // across rebuilds like inverse telecine's.
+            matchesFields: !inverseTelecine && sessionMatchesFields,
+            contentFrameRate: sessionContentFrameRate.map { DeinterlaceConfig.SourceFrameRate(framesPerSecond: $0) }
         )
         host.onFirstHDR10PlusDetected = { [weak self] in
             Task { @MainActor in self?.handleHDR10PlusDetected() }

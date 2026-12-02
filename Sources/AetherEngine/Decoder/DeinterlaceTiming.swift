@@ -163,9 +163,12 @@ struct DeinterlaceTimingWindow {
         return w
     }
 
-    /// The `[Deinterlace] timing` label for a graph: filter, then where inverse telecine runs.
+    /// The `[Deinterlace] timing` label for a graph: filter, then where inverse telecine (or, on branch
+    /// `exact-heights`, field matching alone) runs.
     static func label(for deinterlace: VideoDeinterlace) -> String {
-        let cadence = !deinterlace.inverseTelecine ? "off" : (deinterlace.inverseTelecineIsHardware ? "GPU" : "CPU")
+        let place = deinterlace.inverseTelecineIsHardware ? "GPU" : "CPU"
+        if deinterlace.matchesFields { return "\(deinterlace.filter), fields matched \(place)" }
+        let cadence = !deinterlace.inverseTelecine ? "off" : place
         return "\(deinterlace.filter), inverse telecine \(cadence)"
     }
 }

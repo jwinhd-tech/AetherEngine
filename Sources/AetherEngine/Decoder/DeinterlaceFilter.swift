@@ -14,6 +14,13 @@ struct DeinterlaceConfig: Sendable, Equatable {
     /// The video stream's frame rate, which the buffer source declares under inverse telecine:
     /// `decimate` refuses an input link without one. Unknown (0/1) keeps inverse telecine off.
     var sourceFrameRate = SourceFrameRate()
+    /// Branch `exact-heights`: match fields in front of the deinterlacer without `decimate`, at the stream's
+    /// own rate and always `send_frame`, for whole frames in interlaced flags (a `progressive` verdict).
+    /// Only a frame `fieldmatch` leaves combed is deinterlaced. Ignored under `inverseTelecine`.
+    var matchesFields = false
+    /// The rate the frames come at when the container declares the field rate, for the buffer source
+    /// under inverse telecine (`decimate` would otherwise run its cycle on the field rate).
+    var contentFrameRate: SourceFrameRate?
 
     struct SourceFrameRate: Sendable, Equatable {
         var num: Int32 = 0
@@ -24,6 +31,20 @@ struct DeinterlaceConfig: Sendable, Equatable {
         init(num: Int32 = 0, den: Int32 = 1) {
             self.num = num
             self.den = den
+        }
+
+        /// A rate in frames per second, with the film and video rates as their exact rationals.
+        init(framesPerSecond fps: Double) {
+            let exact: [(Double, Int32, Int32)] = [
+                (24000.0 / 1001.0, 24000, 1001), (24, 24, 1), (25, 25, 1), (30000.0 / 1001.0, 30000, 1001), (30, 30, 1),
+            ]
+            if let match = exact.first(where: { abs($0.0 - fps) < 0.02 }) {
+                self.init(num: match.1, den: match.2)
+            } else if fps > 0, fps.isFinite {
+                self.init(num: Int32((fps * 1000).rounded()), den: 1000)
+            } else {
+                self.init()
+            }
         }
 
         /// The stream's declared rate (`avg_frame_rate`, else `r_frame_rate`, as
@@ -136,6 +157,8 @@ final class DeinterlaceFilter {
 
     /// True while the built graph runs inverse telecine (#853).
     private(set) var builtInverseTelecine = false
+    /// True while the built graph matches fields at the stream's rate (branch `exact-heights`).
+    private(set) var builtMatchesFields = false
     /// Graphs built so far, so a caller can tell a build from the check of a graph already standing (AE#1112).
     private(set) var graphBuilds = 0
 
@@ -187,9 +210,11 @@ final class DeinterlaceFilter {
     var activeDeinterlace: VideoDeinterlace? {
         guard let engine, let builtFilterName else { return nil }
         return VideoDeinterlace(filter: builtFilterName, isHardware: engine == .hardware,
-                                fieldRate: engine == .hardware && !builtInverseTelecine ? config.fieldRate : .frame,
+                                fieldRate: engine == .hardware && !builtInverseTelecine && !builtMatchesFields
+                                    ? config.fieldRate : .frame,
                                 inverseTelecine: builtInverseTelecine,
-                                inverseTelecineIsHardware: builtInverseTelecineHardware)
+                                inverseTelecineIsHardware: builtInverseTelecineHardware,
+                                matchesFields: builtMatchesFields)
     }
 
     /// Inverse telecine for the next build: asked for, with a known source rate (the buffer source
@@ -206,6 +231,21 @@ final class DeinterlaceFilter {
                            category: .swPlayback)
         }
         return false
+    }
+
+    /// Branch `exact-heights`: matched fields for the next build, asked for, not under inverse telecine,
+    /// and `fieldmatch` linked. Logs once why not.
+    private func matchesFieldsBuildable() -> Bool {
+        guard config.matchesFields, !config.inverseTelecine else { return false }
+        guard avfilter_get_by_name("fieldmatch") != nil else {
+            if !loggedInverseTelecineUnavailable {
+                loggedInverseTelecineUnavailable = true
+                EngineLog.emit("[Deinterlace] matched fields unavailable (no fieldmatch in the linked FFmpeg build); "
+                               + "deinterlacing instead", category: .swPlayback)
+            }
+            return false
+        }
+        return true
     }
 
     static func prewarmHardwarePipeline() -> Bool {
@@ -305,14 +345,17 @@ final class DeinterlaceFilter {
         return buildGraph(frame: frame, timeBase: timeBase, engine: .software)
     }
 
-    /// AE#1108: the next hardware build should try the GPU cadence filters.
+    /// AE#1108: the next hardware build should try the GPU cadence filters. Matched fields use the GPU
+    /// `fieldmatch` alone.
     private func wantsHardwareInverseTelecine(frame: UnsafeMutablePointer<AVFrame>) -> Bool {
-        guard config.inverseTelecine, !hwInverseTelecineDisabled, Self.hardwareInverseTelecineFiltersLinked,
+        guard config.inverseTelecine || config.matchesFields, !hwInverseTelecineDisabled,
+              config.inverseTelecine ? Self.hardwareInverseTelecineFiltersLinked
+                  : avfilter_get_by_name("fieldmatch_videotoolbox") != nil,
               Self.hardwareInverseTelecineAccepts(width: frame.pointee.width, height: frame.pointee.height,
                                                   pixelFormat: frame.pointee.format) else {
             return false
         }
-        return inverseTelecineBuildable()
+        return config.inverseTelecine ? inverseTelecineBuildable() : matchesFieldsBuildable()
     }
 
     private func buildGraph(
@@ -374,6 +417,8 @@ final class DeinterlaceFilter {
         if inverseTelecine {
             args += ":frame_rate=\(config.sourceFrameRate.num)/\(config.sourceFrameRate.den)"
         }
+        // Branch `exact-heights`: matched fields, fieldmatch alone at the stream's rate.
+        let matchesFields = !inverseTelecine && matchesFieldsBuildable()
 
         var src: UnsafeMutablePointer<AVFilterContext>?
         var sink: UnsafeMutablePointer<AVFilterContext>?
@@ -402,16 +447,18 @@ final class DeinterlaceFilter {
             // compatible). deint=interlaced: progressive frames pass through (uploaded but
             // untouched).
             let swFmt = is10Bit(frame.pointee.format) ? "p010le" : "nv12"
-            // #853: never field rate under inverse telecine, see the class doc.
-            let mode = config.fieldRate == .field && !inverseTelecine ? "send_field" : "send_frame"
+            // #853: never field rate under inverse telecine, see the class doc. Matched fields keep the
+            // stream's rate too: their frames are whole, and only a combed one is deinterlaced.
+            let mode = config.fieldRate == .field && !inverseTelecine && !matchesFields ? "send_field" : "send_frame"
             let deintOpts = "mode=\(mode):parity=auto:deint=interlaced"
             let hardwareFilter = hardwareFilter ?? ""
-            let gpuCadence = inverseTelecine && inverseTelecineOnGPU
+            let gpuCadence = (inverseTelecine || matchesFields) && inverseTelecineOnGPU
             if gpuCadence {
                 chain = "format=\(swFmt),hwupload,fieldmatch_videotoolbox=\(Self.inverseTelecineFieldMatchOptions),"
-                    + "decimate_videotoolbox,\(hardwareFilter)=\(deintOpts)"
+                    + (inverseTelecine ? "decimate_videotoolbox," : "") + "\(hardwareFilter)=\(deintOpts)"
             } else {
-                chain = (inverseTelecine ? "\(Self.inverseTelecineFieldMatch),decimate," : "")
+                chain = (inverseTelecine ? "\(Self.inverseTelecineFieldMatch),decimate,"
+                         : matchesFields ? "\(Self.inverseTelecineFieldMatch)," : "")
                     + "format=\(swFmt),hwupload,\(hardwareFilter)=\(deintOpts)"
             }
 
@@ -448,11 +495,15 @@ final class DeinterlaceFilter {
             var head = srcC
             var gpuTail = upC
             if gpuCadence {
-                guard let decimateC = linkCadenceFilters(after: upC, in: g, onGPU: true) else { return false }
-                gpuTail = decimateC
-            } else if inverseTelecine {
-                guard let decimateC = linkCadenceFilters(after: srcC, in: g, onGPU: false) else { return false }
-                head = decimateC
+                guard let tail = linkCadenceFilters(after: upC, in: g, onGPU: true, decimates: inverseTelecine) else {
+                    return false
+                }
+                gpuTail = tail
+            } else if inverseTelecine || matchesFields {
+                guard let tail = linkCadenceFilters(after: srcC, in: g, onGPU: false, decimates: inverseTelecine) else {
+                    return false
+                }
+                head = tail
             }
             guard avfilter_link(head, 0, fmtC, 0) >= 0,
                   avfilter_link(fmtC, 0, upC, 0) >= 0,
@@ -468,7 +519,8 @@ final class DeinterlaceFilter {
             // the string-parse path is fine here.
             let filterName = avfilter_get_by_name("bwdif") != nil ? "bwdif" : "yadif"
             let deinterlace = "\(filterName)=mode=send_frame:parity=auto:deint=interlaced"
-            chain = inverseTelecine ? "\(Self.inverseTelecineFieldMatch),\(deinterlace),decimate" : deinterlace
+            chain = inverseTelecine ? "\(Self.inverseTelecineFieldMatch),\(deinterlace),decimate"
+                : matchesFields ? "\(Self.inverseTelecineFieldMatch),\(deinterlace)" : deinterlace
 
             var inputs = avfilter_inout_alloc()
             var outputs = avfilter_inout_alloc()
@@ -508,7 +560,8 @@ final class DeinterlaceFilter {
         builtFilterName = wanted == .hardware ? hardwareFilter
             : (avfilter_get_by_name("bwdif") != nil ? "bwdif" : "yadif")
         builtInverseTelecine = inverseTelecine
-        builtInverseTelecineHardware = inverseTelecine && inverseTelecineOnGPU && wanted == .hardware
+        builtMatchesFields = matchesFields
+        builtInverseTelecineHardware = (inverseTelecine || matchesFields) && inverseTelecineOnGPU && wanted == .hardware
         lastInverseTelecinePTS = nil
         outputTimeBase = av_buffersink_get_time_base(sink)
         width = frame.pointee.width
@@ -523,21 +576,25 @@ final class DeinterlaceFilter {
     }
 
     /// Creates `fieldmatch` and `decimate` (or their `_videotoolbox` ports) and links
-    /// `upstream -> fieldmatch -> decimate`. Returns `decimate`, or nil when either fails.
+    /// `upstream -> fieldmatch -> decimate`. Returns the last of them, or nil when one fails. Without
+    /// `decimates` (matched fields) only `fieldmatch` is created.
     private func linkCadenceFilters(after upstream: UnsafeMutablePointer<AVFilterContext>,
                                     in g: UnsafeMutablePointer<AVFilterGraph>,
-                                    onGPU: Bool) -> UnsafeMutablePointer<AVFilterContext>? {
+                                    onGPU: Bool, decimates: Bool = true) -> UnsafeMutablePointer<AVFilterContext>? {
         let suffix = onGPU ? "_videotoolbox" : ""
-        guard let matchFilter = avfilter_get_by_name("fieldmatch" + suffix),
-              let decimateFilter = avfilter_get_by_name("decimate" + suffix) else { return nil }
+        guard let matchFilter = avfilter_get_by_name("fieldmatch" + suffix) else { return nil }
         var matchCtx: UnsafeMutablePointer<AVFilterContext>?
-        var decimateCtx: UnsafeMutablePointer<AVFilterContext>?
         let matchRet = avfilter_graph_create_filter(&matchCtx, matchFilter, "match",
                                                     Self.inverseTelecineFieldMatchOptions, nil, g)
+        guard matchRet >= 0, let matchC = matchCtx, avfilter_link(upstream, 0, matchC, 0) >= 0 else {
+            EngineLog.emit("[Deinterlace] cadence filter failed fieldmatch\(suffix)=\(matchRet)", category: .swPlayback)
+            return nil
+        }
+        guard decimates else { return matchC }
+        guard let decimateFilter = avfilter_get_by_name("decimate" + suffix) else { return nil }
+        var decimateCtx: UnsafeMutablePointer<AVFilterContext>?
         let decimateRet = avfilter_graph_create_filter(&decimateCtx, decimateFilter, "decimate", nil, nil, g)
-        guard matchRet >= 0, decimateRet >= 0, let matchC = matchCtx, let decimateC = decimateCtx,
-              avfilter_link(upstream, 0, matchC, 0) >= 0,
-              avfilter_link(matchC, 0, decimateC, 0) >= 0 else {
+        guard decimateRet >= 0, let decimateC = decimateCtx, avfilter_link(matchC, 0, decimateC, 0) >= 0 else {
             EngineLog.emit("[Deinterlace] inverse telecine filters failed fieldmatch\(suffix)=\(matchRet) "
                            + "decimate\(suffix)=\(decimateRet)", category: .swPlayback)
             return nil
@@ -658,6 +715,7 @@ final class DeinterlaceFilter {
         engine = nil
         builtFilterName = nil
         builtInverseTelecine = false
+        builtMatchesFields = false
         builtInverseTelecineHardware = false
         lastInverseTelecinePTS = nil
         outputTimeBase = AVRational(num: 0, den: 1)

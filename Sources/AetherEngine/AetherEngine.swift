@@ -3051,6 +3051,13 @@ public final class AetherEngine: ObservableObject {
     var lastInverseTelecine = false
     /// #853: the last load's cadence sample; nil when no sample ran (not a candidate, `.force`, a rebuild).
     var lastInverseTelecineVerdict: TelecineCadenceProbe.Verdict?
+    /// Branch `exact-heights`: this session matches fields at the stream's own rate (a `progressive`
+    /// verdict), so its frames go through `fieldmatch` and only a frame still combed is deinterlaced.
+    /// Kept across the session's rebuilds like the inverse telecine decision; a fresh decision clears it.
+    var sessionMatchesFields = false
+    /// The rate a decided session's frames come at when its container declares the field rate (59.94
+    /// for 29.97 fps frames); nil when the declared rate is the frames' own.
+    var sessionContentFrameRate: Double?
     /// #853: the refresh rate the last load asked the display for, for tests on platforms where the
     /// criteria write does nothing (macOS).
     var lastRequestedDisplayRate: Double?
@@ -5793,7 +5800,8 @@ public final class AetherEngine: ObservableObject {
             options: options, probe: probe, probeOpened: probeOpened, codecID: detectedCodecID,
             fieldOrder: detectedFieldOrder, frameRate: detectedRate,
             codedHeight: probedGeometry?.height ?? 0, startPosition: startPosition, generation: gen)
-        let presentationRate = Self.presentationFrameRate(source: detectedRate, inverseTelecine: inverseTelecine)
+        let presentationRate = Self.presentationFrameRate(
+            source: detectedRate, inverseTelecine: inverseTelecine, contentRate: sessionContentFrameRate)
         let snappedRate = FrameRateSnap.snap(presentationRate ?? 0)
         lastRequestedDisplayRate = snappedRate
         EngineLog.emit("[AetherEngine] load url=\(url.absoluteString) source-format=\(detectedFormat) effective-format=\(effectiveFormat) rate=\(snappedRate.map { String(format: "%.3f", $0) } ?? "n/a")", category: .engine)
@@ -6370,8 +6378,11 @@ public final class AetherEngine: ObservableObject {
         // inconclusive keeps today's routing. VOD + seekable only: the sample moves the read position of
         // the demuxer the session reuses, and live 1080i broadcast (the case the rule exists for) is
         // neither seekable nor mis-declared.
+        // Branch `exact-heights`: a cadence sample that decided (inverse telecine or matched fields) read
+        // interlaced flags on the decoded frames and picked the display rate for this path, so it holds.
+        let cadenceHoldsSoftwareRoute = inverseTelecine || sessionMatchesFields
         if useSoftwarePath, probeOpened, !options.isLive, probe.isSourceSeekable,
-           probe.videoStreamIndex >= 0, !multiviewCarriage,
+           probe.videoStreamIndex >= 0, !multiviewCarriage, !cadenceHoldsSoftwareRoute,
            VideoRoutingPolicy.routesSoftwareForDeclaredInterlace(
                codecID: detectedCodecID,
                fieldOrder: detectedFieldOrder,
@@ -6546,7 +6557,7 @@ public final class AetherEngine: ObservableObject {
                 demuxedAudioLive: SessionOptionCorrection.isDemuxedAudioLive(
                     isLive: options.isLive,
                     hasCompanionAudioReader: (customReader as? LiveIngestSourceInfo)?.companionAudioReader != nil),
-                outputFrameRate: inverseTelecine ? presentationRate : nil)
+                outputFrameRate: inverseTelecine || sessionMatchesFields ? presentationRate : nil)
         if let line = upscaleDecision.logLine {
             EngineLog.emit(line, category: .engine)
         }

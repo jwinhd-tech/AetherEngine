@@ -12,6 +12,18 @@ the public-API contract.
 
 ### Added
 
+- **Whole frames in interlaced flags play at their own rate (branch `exact-heights`).** A PsF Blu-ray,
+  1080i25 carriage of film or a progressive master with a wrong flag was deinterlaced: softer, and at field
+  rate twice the frames, so a 23.976 Hz display dropped every other one (49.10 fps, 2,837 dropped on one
+  film). The load's cadence sample now also decides `progressive` (matched frames progressive wherever they
+  move, no repeat), and such a session runs `fieldmatch` in front of the deinterlacer at the stream's rate.
+  A frame left combed, such as a video insert, is still deinterlaced. `VideoDeinterlace.matchesFields` says
+  so.
+- **The cadence sample reads HD, H.264, VC-1 and declared field rates (branch `exact-heights`).** `.auto`
+  sampled SD NTSC MPEG-2 only. It now samples MPEG-2, VC-1, MPEG-4 Part 2 and H.264 declared interlaced, SD
+  and HD, at 23.976 to 30 fps, so hard-telecined HD film gets inverse telecine too. A container that declares
+  the field rate (59.94 for 29.97 fps frames) is read as half of it, so such a film asks for 23.976 Hz
+  instead of 47.95.
 - **Untagged SD shows as BT.601 on the software path (branch `exact-heights`).** A picture of 576 lines or
   fewer that declares neither primaries nor matrix was shown as BT.709. It now gets the BT.601 matrix with
   SMPTE-C (up to 486 lines) or EBU primaries, as DVDs are made, and scrub stills follow.
