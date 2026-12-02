@@ -8,9 +8,11 @@ import AetherLibavutil
 /// DTS:X is carried on, in its standard presentation only. The standard presentation carries its four
 /// heights in a regular XLL channel set at the end of every frame, and the encoder folds each of them at
 /// -3 dB into the bed speaker under it. FFmpegBuild's `x_heights` option (a local patch, #798) decodes
-/// that channel set, outputs 7.1.4 and removes the fold from the bed. The alternate presentations, which
-/// carry objects, keep their plain 7.1 and are refused here. What is left is naming the twelve channels,
-/// each of which plays on its own speaker of a 7.1.4 or 9.1.6 layout.
+/// that channel set and outputs 7.1.4. From FFmpegBuild 3.13 the bed comes as coded, fold included, so
+/// the fold comes out here (`DTSXHeightFold`), with the samples FFmpegBuild 3.12.1's decoder gave. The
+/// alternate presentations, which carry objects, keep their plain 7.1 and are refused here (3.14 decodes
+/// their heights too; `x_presentation` names them). What is left is naming the twelve channels, each of
+/// which plays on its own speaker of a 7.1.4 or 9.1.6 layout.
 final class DTSXObjectAudioDecoder: ObjectAudioDecoding {
 
     struct DecoderError: Error, CustomStringConvertible {
@@ -37,6 +39,12 @@ final class DTSXObjectAudioDecoder: ObjectAudioDecoding {
         (AV_CHAN_TOP_BACK_LEFT, .bed(.topRearLeft)), (AV_CHAN_TOP_BACK_RIGHT, .bed(.topRearRight)),
     ]
     static let roles = channels.map(\.1)
+    /// Slots of the four heights in `channels`: top front left, top front right, top back left, top back right.
+    static let heightSlots = [8, 9, 10, 11]
+    /// Slots of the bed channel each height is folded into, in `heightSlots` order: L, R, the rear surrounds.
+    static let foldBedSlots = [1, 2, 6, 7]
+    /// Blocks after a load whose samples are logged as a checksum (`logChecksum`).
+    static let checksumBlocks = 4
 
     /// Frames decoded after a reset only to rebuild the core's filter history, which the lossless
     /// residual is coded against. Entered mid-stream, the first frame reconstructs as distorted audio
@@ -67,6 +75,14 @@ final class DTSXObjectAudioDecoder: ObjectAudioDecoding {
     /// Samples in the last frame that decoded, for one that did not.
     private var nominalFrames = 512
     private var framesWithoutHeights = 0
+    /// Whether this FFmpegBuild hands over the bed as coded, the heights still folded into it. Read from
+    /// the decoder's `x_presentation` option, which came with 3.14.0; 3.9 to 3.12 removed the fold
+    /// themselves. 3.13.0 handed the bed over as coded without the option, and Package.swift keeps it out.
+    private let foldInBed: Bool
+    /// The four bed planes with their heights taken out, `foldScratchFrames` samples each.
+    private var foldScratch: UnsafeMutableRawPointer?
+    private var foldScratchFrames = 0
+    private var checksumsLeft = checksumBlocks
 
     init() throws {
         guard let codec = avcodec_find_decoder(AV_CODEC_ID_DTS),
@@ -96,9 +112,11 @@ final class DTSXObjectAudioDecoder: ObjectAudioDecoding {
         self.parser = parser
         self.packet = packet
         self.frame = frame
+        foldInBed = av_opt_find(context.pointee.priv_data, "x_presentation", nil, 0, 0) != nil
     }
 
     deinit {
+        foldScratch?.deallocate()
         dropPending()
         av_parser_close(parser)
         var packet: UnsafeMutablePointer<AVPacket>? = self.packet
@@ -123,7 +141,7 @@ final class DTSXObjectAudioDecoder: ObjectAudioDecoding {
                     verdict = .refused("\(frame.pointee.sample_rate) Hz")
                     return
                 }
-                if (8..<12).allSatisfy({ carries(Self.channels[$0].0) }) {
+                if (8..<12).allSatisfy({ carries(Self.channels[$0].0) }) && !isAlternatePresentation {
                     verdict = .renders("7.1.4")
                 } else {
                     framesWithoutHeights += 1
@@ -237,7 +255,9 @@ final class DTSXObjectAudioDecoder: ObjectAudioDecoding {
         discontinuity = true
     }
 
-    /// Converts the decoded frame into the block layout, or counts it as priming.
+    /// Converts the decoded frame into the block layout, or counts it as priming. On an FFmpegBuild that
+    /// hands over the bed as coded (`foldInBed`), the heights come out of their bed channels first, so the
+    /// renderer gets the samples FFmpegBuild 3.12.1's decoder gave it.
     private func takeFrame() throws {
         let frames = Int(frame.pointee.nb_samples)
         let offset = inputFrames
@@ -250,34 +270,103 @@ final class DTSXObjectAudioDecoder: ObjectAudioDecoding {
         guard frame.pointee.sample_rate == Int32(ObjectAudioRendering.sampleRate) else {
             throw DecoderError(message: "\(frame.pointee.sample_rate) Hz frame")
         }
-        let samples = UnsafeMutablePointer<Float>.allocate(capacity: frames * Self.channels.count)
-        samples.initialize(repeating: 0, count: frames * Self.channels.count)
+        // Each plane of the frame by its slot in `channels`.
+        var planes = [UnsafeRawPointer?](repeating: nil, count: Self.channels.count)
         var layout = frame.pointee.ch_layout
         for index in 0..<Int(layout.nb_channels) {
             let channel = av_channel_layout_channel_from_index(&layout, UInt32(index))
             guard let slot = Self.channels.firstIndex(where: { $0.0 == channel }) else {
-                samples.deallocate()
                 throw DecoderError(message: "channel \(channel.rawValue) outside DTS:X's 7.1.4")
             }
-            guard let source = frame.pointee.extended_data[index] else { continue }
+            planes[slot] = frame.pointee.extended_data[index].map { UnsafeRawPointer($0) }
+        }
+        let format = AVSampleFormat(rawValue: frame.pointee.format)
+        if isAlternatePresentation {
+            // Its heights fold at other gains: it keeps its 7.1 bed as coded, as on FFmpegBuild 3.12.1.
+            for slot in Self.heightSlots { planes[slot] = nil }
+        } else if foldInBed, Self.heightSlots.allSatisfy({ planes[$0] != nil }) {
+            removeFold(from: &planes, format: format, frames: frames)
+        }
+        let samples = UnsafeMutablePointer<Float>.allocate(capacity: frames * Self.channels.count)
+        samples.initialize(repeating: 0, count: frames * Self.channels.count)
+        for slot in 0..<Self.channels.count {
+            guard let source = planes[slot] else { continue }
             let target = samples + slot * frames
-            switch AVSampleFormat(rawValue: frame.pointee.format) {
+            switch format {
             case AV_SAMPLE_FMT_S32P:
-                let input = UnsafeRawPointer(source).assumingMemoryBound(to: Int32.self)
+                let input = source.assumingMemoryBound(to: Int32.self)
                 for n in 0..<frames { target[n] = Float(input[n]) * (1.0 / 2_147_483_648.0) }
             case AV_SAMPLE_FMT_S16P:
-                let input = UnsafeRawPointer(source).assumingMemoryBound(to: Int16.self)
+                let input = source.assumingMemoryBound(to: Int16.self)
                 for n in 0..<frames { target[n] = Float(input[n]) * (1.0 / 32_768.0) }
             case AV_SAMPLE_FMT_FLTP:
-                target.update(from: UnsafeRawPointer(source).assumingMemoryBound(to: Float.self), count: frames)
+                target.update(from: source.assumingMemoryBound(to: Float.self), count: frames)
             default:
                 samples.deallocate()
                 throw DecoderError(message: "sample format \(frame.pointee.format)")
             }
         }
+        if checksumsLeft > 0 {
+            checksumsLeft -= 1
+            logChecksum(planes, format: format, frames: frames, offset: offset)
+        }
         pending.append(Pending(samples: samples, frameCount: frames, inputFrameOffset: offset,
                                isDiscontinuity: discontinuity))
         discontinuity = false
+    }
+
+    /// Points the four bed planes at copies with their heights taken out (`DTSXHeightFold`). The
+    /// decoder's own planes are not written.
+    private func removeFold(from planes: inout [UnsafeRawPointer?], format: AVSampleFormat, frames: Int) {
+        guard format == AV_SAMPLE_FMT_S32P || format == AV_SAMPLE_FMT_S16P else { return }
+        if foldScratchFrames < frames {
+            foldScratch?.deallocate()
+            foldScratch = UnsafeMutableRawPointer.allocate(
+                byteCount: Self.foldBedSlots.count * frames * MemoryLayout<Int32>.stride,
+                alignment: MemoryLayout<Int32>.alignment)
+            foldScratchFrames = frames
+        }
+        guard let scratch = foldScratch else { return }
+        for (pair, (bedSlot, heightSlot)) in zip(Self.foldBedSlots, Self.heightSlots).enumerated() {
+            guard let bed = planes[bedSlot], let height = planes[heightSlot] else { continue }
+            let copy = scratch + pair * frames * MemoryLayout<Int32>.stride
+            if format == AV_SAMPLE_FMT_S32P {
+                let out = copy.bindMemory(to: Int32.self, capacity: frames)
+                out.update(from: bed.assumingMemoryBound(to: Int32.self), count: frames)
+                DTSXHeightFold.removeFold(bed: out, height: height.assumingMemoryBound(to: Int32.self), count: frames)
+            } else {
+                let out = copy.bindMemory(to: Int16.self, capacity: frames)
+                out.update(from: bed.assumingMemoryBound(to: Int16.self), count: frames)
+                DTSXHeightFold.removeFold(bed: out, height: height.assumingMemoryBound(to: Int16.self), count: frames)
+            }
+            planes[bedSlot] = UnsafeRawPointer(copy)
+        }
+    }
+
+    /// The first blocks of a load as FNV-1a checksums of what the renderer gets, so this decode can be
+    /// checked sample for sample against a reference decode of the same track: every slot in `channels`
+    /// order, each sample as a 32-bit integer (16-bit samples widened), a missing slot as zeros.
+    private func logChecksum(_ planes: [UnsafeRawPointer?], format: AVSampleFormat, frames: Int, offset: Int64) {
+        guard format == AV_SAMPLE_FMT_S32P || format == AV_SAMPLE_FMT_S16P else { return }
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for slot in 0..<Self.channels.count {
+            for n in 0..<frames {
+                var value: UInt32 = 0
+                if let plane = planes[slot] {
+                    value = format == AV_SAMPLE_FMT_S32P
+                        ? UInt32(bitPattern: plane.assumingMemoryBound(to: Int32.self)[n])
+                        : UInt32(bitPattern: Int32(plane.assumingMemoryBound(to: Int16.self)[n]))
+                }
+                for byte in 0..<4 {
+                    hash ^= UInt64((value >> UInt32(8 * byte)) & 0xff)
+                    hash = hash &* 0x0000_0100_0000_01b3
+                }
+            }
+        }
+        EngineLog.emit(
+            "[DTSXObjectAudioDecoder] checksum offset=\(offset) frames=\(frames) "
+                + "fold=\(foldInBed ? "removed here" : "removed by FFmpeg") fnv=\(String(format: "%016llx", hash))",
+            category: .session)
     }
 
     private func carries(_ channel: AVChannel) -> Bool {
@@ -285,8 +374,24 @@ final class DTSXObjectAudioDecoder: ObjectAudioDecoding {
         return av_channel_layout_index_from_channel(&layout, channel) >= 0
     }
 
+    /// The presentation the decoder's last heights came from (`x_presentation`): 0 none yet, 1 the
+    /// standard one, else the low byte of the alternate presentation's syncword. 1 on an FFmpegBuild
+    /// before the option, which decodes the standard presentation's heights only.
+    private var presentation: Int64 {
+        var value: Int64 = 1
+        return av_opt_get_int(context.pointee.priv_data, "x_presentation", 0, &value) >= 0 ? value : 1
+    }
+
+    /// Whether the last heights came from an alternate presentation, which this decoder does not render.
+    private var isAlternatePresentation: Bool {
+        foldInBed && presentation > 1
+    }
+
     /// Why a decoded frame without heights is not rendered, from FFmpeg's profile.
     private var presentationText: String {
+        if isAlternatePresentation {
+            return "DTS:X in an alternate presentation (0x\(String(presentation, radix: 16))), which plays as its 7.1 bed"
+        }
         switch context.pointee.profile {
         case AV_PROFILE_DTS_HD_MA_X_IMAX:
             return "DTS:X in a presentation with objects, which plays as its 7.1 bed"

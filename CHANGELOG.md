@@ -10,6 +10,14 @@ the public-API contract.
 
 ## [Unreleased]
 
+### Changed
+
+- **FFmpegBuild 3.19.3 on branch `exact-heights`, DTS:X unchanged.** The branch stayed on FFmpegBuild 3.12.1
+  because 3.13.0 stopped removing the DTS:X height fold in the decoder, and the exact render needs the bed
+  without it. It now takes 3.19.3, with the GPU `fieldmatch` and `decimate` and `bwdif_videotoolbox`, and
+  removes the fold itself (`DTSXHeightFold`) with the same arithmetic. {{PROOF}} An alternate presentation
+  (IMAX) still plays as its 7.1 bed.
+
 ### Fixed
 
 - **A subtitle side reader yields to software sessions too (#240).** The side reader leaves the source

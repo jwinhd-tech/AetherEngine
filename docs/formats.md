@@ -1151,6 +1151,13 @@ The object counts reach a host too, once a second, as `LiveTelemetry.objectAudio
 
 DTS:X's standard presentation is a 7.1 bed and four fixed heights (the top front and top back pairs). Each height is folded at -3 dB into the bed speaker under it (top front left into L, top back left into the left rear, and so on), so that a 7.1 decoder plays the whole soundtrack.
 
+**On branch `exact-heights`** the render is exact, as in 7.56.0: the bed plays with each height's fold removed and each height on its own speaker (`ObjectAudioRenderer`). The `BedRegression` paragraphs below describe upstream.
+
+- FFmpegBuild 3.9 to 3.12 removed the fold inside the decoder. From 3.13 the decoder hands the bed as coded, so `DTSXObjectAudioDecoder` removes it with `DTSXHeightFold`, the same arithmetic: the height times 23170/32768, rounded, subtracted from L, R and the rear pair at 24 bits, clipped.
+- The decoder exports `x_presentation` from 3.14 on, so its presence says the bed comes as coded.
+- Measured: {{PROOF}}
+- An alternate presentation, which 3.12.1 did not decode, still plays as its 7.1 bed.
+
 **Decoding the heights.** The heights travel in a regular XLL channel set at the end of every lossless frame, behind their own syncword. Upstream FFmpeg recognises that syncword (it is what makes it label a track "DTS-HD MA + DTS:X") but then skips the channel set. FFmpegBuild's patch decodes it with FFmpeg's own XLL code. With the decoder option `x_heights`, which `DTSXObjectAudioDecoder` sets, it outputs 7.1.4: the bed exactly as coded (heights still folded in), next to the four heights. Without the option the decoder's output is unchanged.
 
 **Rendering.** Nothing is subtracted from the bed. Every output is built from that bed alone by `BedRegression` in its fold mode: `W = D + (R − D · F) · A`.

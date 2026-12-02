@@ -156,7 +156,8 @@ Notes:
 | `ObjectAudioRenderer.swift` | Branch `exact-heights`: the exact render, every element rendered into the layout from its metadata with ramps, as in 7.56.0 (upstream's `BedRegression` and `ObjectAudioPlacement` are not on this branch). |
 | `AllocentricPanner.swift` | Constant-power point-source gains in the allocentric room model, TS 103 448 speaker targets. |
 | `TrueHDObjectAudioDecoder.swift` | LibTrueHD 3.1.0 (branch `exact-heights`): the object presentation decoded exactly, matrix interpolation included, for the object renderer. |
-| `DTSXObjectAudioDecoder.swift` | FFmpeg `dca` with `x_heights`: the standard presentation's 7.1 bed and four heights, one channel per speaker (branch `exact-heights`). |
+| `DTSXObjectAudioDecoder.swift` | FFmpeg `dca` with `x_heights`: the standard presentation's 7.1 bed, its fold removed (`DTSXHeightFold`), and four heights, one channel per speaker; an alternate presentation plays as its 7.1 bed (branch `exact-heights`). |
+| `DTSXHeightFold.swift` | Branch `exact-heights`: removes each DTS:X height's -3 dB fold from the bed speaker under it, with FFmpegBuild 3.12.1's arithmetic, for a decoder (3.13 and later) that hands the bed as coded. |
 | `SpatialBedOutput.swift` | `SpatialBedFormat` (PCM or APAC, and the route rule `.render` uses), the bed buffers and packets, `PCMBedPacker`, the 24-bit PCM sink next to `APACEncodePipeline`, and `BinauralBedSink`, which renders the bed binaurally before packing it as stereo. |
 | `SoftwareAPACProducer.swift` | Software path: TrueHD Atmos / DTS:X rendered into a speaker bed through `SpatialAudioBridge` as APAC or PCM, handed to the audio renderer as sample buffers. |
 | `SpatialSpeakerLayout.swift` | `SpatialSpeakerLayout` / `SpatialSpeaker`: the public speaker beds object audio is rendered into. |

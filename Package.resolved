@@ -1,13 +1,13 @@
 {
-  "originHash" : "5f44899b3b4561bb1aed4284496fd719ebadc2c9295830b6b12878600bbad063",
+  "originHash" : "f0e22b715a098b5fe192da525043fa166938181332abf9ac3e76680cbc224377",
   "pins" : [
     {
       "identity" : "ffmpegbuild",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/superuser404notfound/FFmpegBuild",
       "state" : {
-        "revision" : "9c87af0231fd1403654c14a0e867fe8aa43c5bea",
-        "version" : "3.12.1"
+        "revision" : "719c466b737f227b491a3a2c63083dbac1969336",
+        "version" : "3.19.3"
       }
     },
     {

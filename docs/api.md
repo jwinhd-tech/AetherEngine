@@ -2952,6 +2952,8 @@ Anything else, or any failure to start, keeps `audioBridgeMode` (on the software
 - The automatic audio pick then does not prefer a DTS:X track.
 - The default, `true`, renders both codecs as before. A `reloadAtCurrentPosition(applying:)` can change it.
 
+**`DTSXHeightFold` (branch `exact-heights`).** Removes DTS:X's -3 dB height fold (`gainCode`, 23170/32768) from the bed speakers, the way FFmpegBuild 3.9 to 3.12 did inside the decoder. `removeFold(bed:height:count:)` works in place on one plane, `removingFold(bed:height:)` returns a new one, for `Int32` planes (24 bits in the top bits) and `Int16` ones. The engine applies it itself; it is public for a host's regression test.
+
 See [formats.md](formats.md#truehd-atmos-with-heights) and [DTS:X](formats.md#dtsx-with-heights).
 
 #### `serveIFramePlaylist`
