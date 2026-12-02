@@ -10,6 +10,12 @@ the public-API contract.
 
 ## [Unreleased]
 
+### Added
+
+- **Untagged SD shows as BT.601 on the software path (branch `exact-heights`).** A picture of 576 lines or
+  fewer that declares neither primaries nor matrix was shown as BT.709. It now gets the BT.601 matrix with
+  SMPTE-C (up to 486 lines) or EBU primaries, as DVDs are made, and scrub stills follow.
+
 ### Fixed
 
 - **A subtitle side reader yields to software sessions too (#240).** The side reader leaves the source

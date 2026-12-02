@@ -144,7 +144,16 @@ enum ColorAttachments {
     /// on VideoToolbox's output (`ColorInfoGuessedBy`): nothing declared reads as BT.709 in all three,
     /// at 720x480 and 720x576 as much as at 1080p and for MPEG-2 as much as H.264, and a lone BT.601
     /// matrix gets SMPTE-C primaries and the BT.709 curve.
-    static func presented(_ d: ColorDescription) -> Tags {
+    ///
+    /// Branch `exact-heights`: with the picture's `height`, a standard-definition picture that declares
+    /// neither primaries nor matrix is read as what DVDs and SD broadcast are made in, BT.601: SMPTE-C
+    /// primaries up to 486 lines (NTSC), EBU primaries above (PAL, 576), the BT.601 matrix and the BT.709
+    /// curve either way. Players that guess by size (mpv, Kodi, Infuse) read such a file that way.
+    static func presented(_ d: ColorDescription, height: Int32? = nil) -> Tags {
+        if let sd = standardDefinitionPrimaries(d, height: height) {
+            return Tags(primaries: sd, transfer: transfer(d.transfer) ?? kCVImageBufferTransferFunction_ITU_R_709_2,
+                        matrix: kCVImageBufferYCbCrMatrix_ITU_R_601_4)
+        }
         let declaredPrimaries = primaries(d.primaries)
         let declaredMatrix = matrix(d.matrix)
         let bt709 = kCVImageBufferColorPrimaries_ITU_R_709_2
@@ -172,6 +181,14 @@ enum ColorAttachments {
             primaries: resolvedPrimaries,
             transfer: transfer(d.transfer) ?? kCVImageBufferTransferFunction_ITU_R_709_2,
             matrix: resolvedMatrix)
+    }
+
+    /// The BT.601 primaries for an SD picture that declares neither primaries nor matrix, nil otherwise
+    /// (`presented`). Up to 576 lines; 486 and fewer are NTSC.
+    static func standardDefinitionPrimaries(_ d: ColorDescription, height: Int32?) -> CFString? {
+        guard let height, height > 0, height <= 576,
+              primaries(d.primaries) == nil, matrix(d.matrix) == nil else { return nil }
+        return height <= 486 ? kCVImageBufferColorPrimaries_SMPTE_C : kCVImageBufferColorPrimaries_EBU_3213
     }
 
     /// The colour space CoreVideo manages a buffer with these tags in, i.e. the one playback shows the
