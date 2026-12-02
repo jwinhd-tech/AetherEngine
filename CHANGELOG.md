@@ -24,6 +24,9 @@ the public-API contract.
   listed track whose layout is exactly that 6.0 is folded into 5.1 with the pair half in each
   neighbouring front channel, the one surround in both rears, 6 dB lower for headroom. The matrix is
   `SixTrackFold`. An unlisted track, or any other layout, plays as before.
+- **Untagged SD shows as BT.601 on the software path (branch `exact-heights`).** A picture of 576 lines or
+  fewer that declares neither primaries nor matrix was shown as BT.709. It now gets the BT.601 matrix with
+  SMPTE-C (up to 486 lines) or EBU primaries, as DVDs are made, and scrub stills follow.
 
 ### Fixed
 
