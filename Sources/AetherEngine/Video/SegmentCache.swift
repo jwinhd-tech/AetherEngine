@@ -20,11 +20,7 @@ final class SegmentCache: @unchecked Sendable {
 
     static let defaultBackwardWindow = 20
 
-    struct StaleSweepResult: Sendable, Equatable {
-        let inspectedCount: Int
-        let removedCount: Int
-        let failureCount: Int
-    }
+    typealias StaleSweepResult = SessionDirectoryLiveness.SweepResult
 
     /// AE#412: where a stored segment's first random-access point sits, as an offset from the
     /// segment's ADVERTISED start (its plan boundary). An offset, not an absolute time, so it is
@@ -47,6 +43,7 @@ final class SegmentCache: @unchecked Sendable {
 
     private let condition = NSCondition()
     private let availableVolumeBytes: @Sendable (URL) -> Int64?
+    private let reusesVolumeCapacity: Bool
     private let onResidentSetChanged: (@Sendable () -> Void)?
 
     private let forwardWindow: Int
@@ -90,6 +87,8 @@ final class SegmentCache: @unchecked Sendable {
 
     /// Pinned in RAM (~3.5 KB); AVPlayer fetches exactly once per session; never evicted.
     private var initSegment: Data?
+    /// AE#1095: `initSegment` came from a parked session; the producer's first own init is checked against it.
+    private var adoptedParkedInit = false
 
     /// Mid-session SSAI program-switch inits: (versionID, fromSegment, data). Version 0 = session init.
     private var initVersions: [(versionID: Int, fromSegment: Int, data: Data)] = []
@@ -130,6 +129,7 @@ final class SegmentCache: @unchecked Sendable {
     /// Monotonic across prunes; NOT decremented by pruneOutsideWindow. Lets VideoSegmentProvider
     /// detect gaps below the producer's write head after eviction erases them from indexRange().
     private var _highestStoredIndex: Int = -1
+    private var _totalStoredCount: Int = 0
 
     /// Audit SEG-4: every stored generation of an index gets its own file name, so a URL names exactly
     /// one set of bytes. A reader dropping a vanished entry, or a prune deleting a doomed one after
@@ -146,6 +146,9 @@ final class SegmentCache: @unchecked Sendable {
     /// Plan index -> how many pumps passed it without opening a segment (#358). Survives producer
     /// restarts on purpose: the repeat across a restart is the signal.
     private var foldCounts: [Int: Int] = [:]
+    /// AE#1109: how each stored segment was written. Read only together with `entries`, so a value
+    /// left behind by an eviction is never consulted, and every path that stores an index sets it.
+    private var lineages: [Int: SegmentLineage] = [:]
     /// AE#412: what a stored segment's video is worth to a COLD arrival, per index. Absent = the
     /// producer did not record it (live, or an unresolved time base), and callers must treat that
     /// as "no claim" rather than as bad news.
@@ -195,7 +198,7 @@ final class SegmentCache: @unchecked Sendable {
         retentionBudgetBytes: Int = 0,
         hardDiskLimitBytes: Int? = nil,
         freeDiskReserveBytes: Int = 0,
-        availableVolumeBytes: @escaping @Sendable (URL) -> Int64? = SegmentCache.availableVolumeBytes,
+        availableVolumeBytes: (@Sendable (URL) -> Int64?)? = nil,
         baseDirectory: URL? = nil,
         sessionID: String = UUID().uuidString,
         now: Date = Date(),
@@ -207,7 +210,9 @@ final class SegmentCache: @unchecked Sendable {
         self.retentionBudgetBytes = retentionBudgetBytes
         self.hardDiskLimitBytes = hardDiskLimitBytes.map { max(1, $0) }
         self.freeDiskReserveBytes = max(0, freeDiskReserveBytes)
-        self.availableVolumeBytes = availableVolumeBytes
+        self.availableVolumeBytes = availableVolumeBytes ?? SegmentCache.availableVolumeBytes
+        // An injected probe is a test double whose answers the test scripts call by call.
+        self.reusesVolumeCapacity = availableVolumeBytes == nil
         self.nativeLiveDVRPolicy = nativeLiveDVRPolicy
         self.onResidentSetChanged = onResidentSetChanged
 
@@ -258,10 +263,8 @@ final class SegmentCache: @unchecked Sendable {
         if fd >= 0 { Darwin.close(fd) }
     }
 
-    /// Bounded crash-remnant cleanup. Only expired sibling directories are eligible; the current
-    /// UUID and fresh sessions are never removed. Preserve upstream creation-time age and held-lock
-    /// liveness checks. Both directory inspection and deletion are capped
-    /// so a cache root with many crash remnants cannot create an unbounded startup I/O burst.
+    /// Bounded crash-remnant cleanup, through the sweep the software packet spool shares
+    /// (`SessionDirectoryLiveness.sweepStale`): expired sibling directories whose marker is not held.
     static func sweepStaleSessionDirs(
         baseDir: URL,
         currentSession: String,
@@ -269,51 +272,26 @@ final class SegmentCache: @unchecked Sendable {
         maxEntries: Int = 128,
         maxRemovals: Int = 16
     ) -> StaleSweepResult {
-        let fm = FileManager.default
-        guard maxEntries > 0, maxRemovals > 0 else {
-            return StaleSweepResult(inspectedCount: 0, removedCount: 0, failureCount: 0)
-        }
-        var failures = 0
-        guard let enumerator = fm.enumerator(
-            at: baseDir,
-            includingPropertiesForKeys: [.isDirectoryKey, .creationDateKey],
-            options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants],
-            errorHandler: { _, _ in failures += 1; return false }
-        ) else {
-            return StaleSweepResult(inspectedCount: 0, removedCount: 0, failureCount: max(1, failures))
-        }
-
-        let cutoff = now.addingTimeInterval(-3600)
-        var inspected = 0
-        var removed = 0
-        while inspected < maxEntries, let entry = enumerator.nextObject() as? URL {
-            inspected += 1
-            guard entry.lastPathComponent != currentSession, removed < maxRemovals else { continue }
-            let values: URLResourceValues
-            do { values = try entry.resourceValues(forKeys: [.isDirectoryKey, .creationDateKey]) }
-            catch { failures += 1; continue }
-            // An unreadable creation date counts as old, as before; liveness still spares a held one.
-            guard values.isDirectory == true, (values.creationDate.map { $0 < cutoff } ?? true) else { continue }
-            // Old does not mean abandoned: spare sessions whose marker is held (AE#451).
-            if SessionDirectoryLiveness.isLive(entry) {
-                EngineLog.emit("[SegmentCache] sweep spared live session dir \(entry.lastPathComponent)",
-                               category: .session)
-                continue
-            }
-            do {
-                try fm.removeItem(at: entry)
-                removed += 1
-            } catch {
-                failures += 1
-            }
-        }
-        return StaleSweepResult(inspectedCount: inspected, removedCount: removed, failureCount: failures)
+        SessionDirectoryLiveness.sweepStale(
+            base: baseDir, currentSession: currentSession, now: now,
+            maxEntries: maxEntries, maxRemovals: maxRemovals, logPrefix: "[SegmentCache]")
     }
 
     // MARK: - Writer side
 
     func setInit(_ data: Data) {
         condition.lock()
+        if adoptedParkedInit {
+            adoptedParkedInit = false
+            if initSegment != data {
+                // The same thing a producer restart inside one session does: the init AVPlayer
+                // already holds stays valid for what follows only if the two agree.
+                EngineLog.emit(
+                    "[SegmentCache] the producer's init (\(data.count) B) differs from the parked "
+                    + "session's (\(initSegment?.count ?? 0) B) (AE#1095)",
+                    category: .session)
+            }
+        }
         initSegment = data
         condition.broadcast()
         condition.unlock()
@@ -434,6 +412,8 @@ final class SegmentCache: @unchecked Sendable {
             entryBytes[index] = data.count
             _totalBytes += data.count
             if index > _highestStoredIndex { _highestStoredIndex = index }
+            _totalStoredCount &+= 1
+            lineages[index] = nil
         }
         let doomed = pruneOutsideWindow()
         if !doomed.isEmpty { residentSetChanged = true }
@@ -454,7 +434,8 @@ final class SegmentCache: @unchecked Sendable {
     /// `videoReach` (AE#412) is what this segment's video offers a cold arrival; nil leaves the
     /// previous claim in place only if the index is re-adopted without one, which no caller does.
     @discardableResult
-    func adopt(index: Int, stagingPath: URL, byteCount: Int, videoReach: VideoReach? = nil) -> Bool {
+    func adopt(index: Int, stagingPath: URL, byteCount: Int, videoReach: VideoReach? = nil,
+               lineage: SegmentLineage? = nil) -> Bool {
         let fileURL = nextSegmentFileURL(index: index)
         var renameOK: Bool
         do {
@@ -475,8 +456,9 @@ final class SegmentCache: @unchecked Sendable {
             }
         }
         condition.lock()
-        // Sealed or not, this staging file is no longer being written.
-        if renameOK { stagingReservations.removeValue(forKey: stagingPath) }
+        // Sealed or not, this staging file is no longer being written; a failed rename deleted it, so
+        // its reservation goes too, and the muxer no longer remembers the path (audit SEG-204).
+        stagingReservations.removeValue(forKey: stagingPath)
         if inProgress[index] == stagingPath { inProgress.removeValue(forKey: index) }
         if renameOK {
             if sealedFromStaging.updateValue(byteCount, forKey: stagingPath) == nil {
@@ -505,12 +487,14 @@ final class SegmentCache: @unchecked Sendable {
             entryBytes[index] = byteCount
             _totalBytes += byteCount
             if index > _highestStoredIndex { _highestStoredIndex = index }
+            _totalStoredCount &+= 1
             // A later epoch produced what an earlier one passed over: a re-anchor moved the
             // boundaries and this index is no longer a hole (#358).
             foldCounts.removeValue(forKey: index)
             // AE#412: the claim describes THESE bytes, so a re-adoption replaces it, and an
             // adoption that cannot state one must not leave the old epoch's claim standing.
             videoReaches[index] = videoReach
+            lineages[index] = lineage
         }
         let doomed = pruneOutsideWindow()
         if !doomed.isEmpty { residentSetChanged = true }
@@ -524,6 +508,122 @@ final class SegmentCache: @unchecked Sendable {
         if residentSetChanged { onResidentSetChanged?() }
         if renameOK { observer?(index, byteCount, parked) }
         return renameOK
+    }
+
+    // MARK: - AE#1095 parking
+
+    /// The sealed segments `detachForParking(into:)` moved out, and what this cache knew about them.
+    struct ParkedSegments: Sendable {
+        let directory: URL
+        let files: [Int: URL]
+        let bytes: [Int: Int]
+        let reaches: [Int: VideoReach]
+        let foldCounts: [Int: Int]
+        let initSegment: Data
+        /// AE#1109: so a rewind before the adopted span can keep it like the session's own segments.
+        var lineages: [Int: SegmentLineage] = [:]
+
+        var totalBytes: Int { bytes.values.reduce(0, +) }
+    }
+
+    /// AE#1095: moves every sealed segment into `directory` and forgets it, so the `close()` that
+    /// follows deletes only what is left (staging files, previews, the i-frame rendition). Run after
+    /// the producer finished and the local server stopped, when nothing reads or writes any more.
+    ///
+    /// nil when a later session could not use any of it: no init, no segments, an SSAI-versioned
+    /// init, or a cache that is already closed.
+    func detachForParking(into directory: URL) -> ParkedSegments? {
+        condition.lock()
+        guard !closed, let initData = initSegment, initVersions.isEmpty, !entries.isEmpty else {
+            condition.unlock()
+            return nil
+        }
+        let files = entries
+        let bytes = entryBytes
+        let reaches = videoReaches
+        let folds = foldCounts
+        let kept = lineages
+        entries.removeAll(keepingCapacity: false)
+        entryBytes.removeAll(keepingCapacity: false)
+        videoReaches.removeAll(keepingCapacity: false)
+        lineages.removeAll(keepingCapacity: false)
+        _totalBytes = 0
+        condition.unlock()
+
+        var moved: [Int: URL] = [:]
+        var movedBytes: [Int: Int] = [:]
+        for (index, url) in files {
+            let target = directory.appendingPathComponent(url.lastPathComponent)
+            guard (try? FileManager.default.moveItem(at: url, to: target)) != nil else { continue }
+            moved[index] = target
+            movedBytes[index] = bytes[index] ?? byteSize(of: target)
+        }
+        guard !moved.isEmpty else { return nil }
+        return ParkedSegments(
+            directory: directory, files: moved, bytes: movedBytes,
+            reaches: reaches.filter { moved[$0.key] != nil }, foldCounts: folds, initSegment: initData,
+            lineages: kept.filter { moved[$0.key] != nil })
+    }
+
+    /// AE#1095: takes over a parked session's segments below `frontier` as if this session had cut
+    /// them, init included. Runs before the first producer starts and before the local server
+    /// answers. Returns what was taken; the caller discards the parked directory with the rest.
+    @discardableResult
+    func adoptParked(_ parked: ParkedSegments, below frontier: Int) -> (segments: Int, bytes: Int) {
+        var moved: [(index: Int, url: URL, bytes: Int)] = []
+        for (index, url) in parked.files where index < frontier {
+            let target = nextSegmentFileURL(index: index)
+            guard (try? FileManager.default.moveItem(at: url, to: target)) != nil else { continue }
+            moved.append((index, target, parked.bytes[index] ?? byteSize(of: target)))
+        }
+        condition.lock()
+        guard !closed else {
+            condition.unlock()
+            for entry in moved { try? FileManager.default.removeItem(at: entry.url) }
+            return (0, 0)
+        }
+        var adoptedBytes = 0
+        for entry in moved {
+            if let oldBytes = entryBytes[entry.index] { _totalBytes -= oldBytes }
+            entries[entry.index] = entry.url
+            entryBytes[entry.index] = entry.bytes
+            videoReaches[entry.index] = parked.reaches[entry.index]
+            lineages[entry.index] = parked.lineages[entry.index]
+            _totalBytes += entry.bytes
+            adoptedBytes += entry.bytes
+            if entry.index > _highestStoredIndex { _highestStoredIndex = entry.index }
+            _totalStoredCount &+= 1
+        }
+        // The folds describe the source, not the session: a hole the old pumps passed over is one
+        // the new ones will pass over too, and the #358 arms count across restarts on purpose. From
+        // the frontier on, the new producer cuts and counts for itself, like a fresh session.
+        for (index, count) in parked.foldCounts where index < frontier && entries[index] == nil {
+            foldCounts[index] = max(foldCounts[index] ?? 0, count)
+        }
+        if initSegment == nil, !moved.isEmpty {
+            initSegment = parked.initSegment
+            adoptedParkedInit = true
+        }
+        let doomed = pruneOutsideWindow()
+        condition.broadcast()
+        condition.unlock()
+        for url in doomed { try? FileManager.default.removeItem(at: url) }
+        if !moved.isEmpty { onResidentSetChanged?() }
+        return (moved.count, adoptedBytes)
+    }
+
+    /// Where the first producer of a session that adopts parked segments starts: the first index at or
+    /// after `start` that neither holds a segment nor is a hole the old pumps folded over. Never past
+    /// the last segment, so a fully parked title still has a producer that reaches the end.
+    static func parkedAdoptionFrontier(start: Int, stored: Set<Int>, folded: Set<Int>,
+                                       planCount: Int) -> Int {
+        guard planCount > 0 else { return 0 }
+        var index = min(max(0, start), planCount - 1)
+        while index < planCount - 1,
+              stored.contains(index) || (index > start && folded.contains(index)) {
+            index += 1
+        }
+        return index
     }
 
     @discardableResult
@@ -543,6 +643,7 @@ final class SegmentCache: @unchecked Sendable {
         entries.removeAll(keepingCapacity: false)
         entryBytes.removeAll(keepingCapacity: false)
         videoReaches.removeAll(keepingCapacity: false)
+        lineages.removeAll(keepingCapacity: false)
         initSegment = nil
         initVersions.removeAll(keepingCapacity: false)
         inProgress.removeAll(keepingCapacity: false)
@@ -596,6 +697,40 @@ final class SegmentCache: @unchecked Sendable {
             .volumeAvailableCapacity.map(Int64.init)
     }
 
+    /// The staging write path asks for the free space on every 64 KiB write when a reserve is set,
+    /// and each ask is a stat call on the producer thread. The answer is reused for a short interval,
+    /// less what this cache has admitted since, so a burst cannot walk past the reserve on a stale
+    /// number. An eviction drops it, because that is the moment the number is known to be wrong.
+    private static let volumeCapacityReuseSeconds: Double = 0.5
+    private let volumeProbeLock = NSLock()
+    private var volumeProbe: (at: DispatchTime, free: Int64, admittedSince: Int64)?
+
+    private func freeVolumeBytesForAdmission(bytes: Int) -> Int64? {
+        guard reusesVolumeCapacity else { return availableVolumeBytes(sessionDir) }
+        let now = DispatchTime.now()
+        volumeProbeLock.lock()
+        if var probe = volumeProbe,
+           Double(now.uptimeNanoseconds &- probe.at.uptimeNanoseconds) / 1e9 < Self.volumeCapacityReuseSeconds {
+            probe.admittedSince += Int64(bytes)
+            volumeProbe = probe
+            let remaining = probe.free - probe.admittedSince + Int64(bytes)
+            volumeProbeLock.unlock()
+            return remaining
+        }
+        volumeProbeLock.unlock()
+        guard let free = availableVolumeBytes(sessionDir) else { return nil }
+        volumeProbeLock.lock()
+        volumeProbe = (now, free, Int64(bytes))
+        volumeProbeLock.unlock()
+        return free
+    }
+
+    private func invalidateVolumeCapacityProbe() {
+        volumeProbeLock.lock()
+        volumeProbe = nil
+        volumeProbeLock.unlock()
+    }
+
     func stagingWriteAdmission(path: URL, bytes: Int, waitForConsumer: Bool = false,
                                shouldStop: () -> Bool = { false }) -> SegmentWriteAdmission {
         guard !shouldStop() else { return .cancelled }
@@ -622,7 +757,7 @@ final class SegmentCache: @unchecked Sendable {
             if hasRoom {
                 if freeDiskReserveBytes > 0 {
                     // An unknown capacity does not silently disable an explicitly requested reserve.
-                    guard let free = availableVolumeBytes(sessionDir), free >= 0 else {
+                    guard let free = freeVolumeBytesForAdmission(bytes: bytes), free >= 0 else {
                         return rejectedForStorage(shouldStop: shouldStop)
                     }
                     let (required, overflow) = Int64(freeDiskReserveBytes).addingReportingOverflow(Int64(bytes))
@@ -633,6 +768,7 @@ final class SegmentCache: @unchecked Sendable {
                         condition.unlock()
                         for url in more { try? FileManager.default.removeItem(at: url) }
                         if more.isEmpty { return rejectedForStorage(shouldStop: shouldStop) }
+                        invalidateVolumeCapacityProbe()
                         onResidentSetChanged?()
                         continue // An open reader may still own an unlinked file: measure again.
                     }
@@ -704,6 +840,7 @@ final class SegmentCache: @unchecked Sendable {
                 removed += bytes
                 _totalBytes -= bytes
                 videoReaches.removeValue(forKey: index)
+                lineages.removeValue(forKey: index)
                 doomed.append(url)
             }
         }
@@ -801,6 +938,7 @@ final class SegmentCache: @unchecked Sendable {
         entries.removeValue(forKey: index)
         _totalBytes -= entryBytes.removeValue(forKey: index) ?? 0
         videoReaches.removeValue(forKey: index)
+        lineages.removeValue(forKey: index)
         condition.broadcast()
         condition.unlock()
         EngineLog.emit("[SegmentCache] seg-\(index) vanished from disk; entry dropped (AE#451)",
@@ -952,9 +1090,12 @@ final class SegmentCache: @unchecked Sendable {
             _totalBytes -= entryBytes[k] ?? byteSize(of: url)
             entryBytes.removeValue(forKey: k)
             entries.removeValue(forKey: k)
+            videoReaches.removeValue(forKey: k)
+            lineages.removeValue(forKey: k)
             doomed.append(url)
         }
         _evictionCount += doomed.count
+        if !doomed.isEmpty { condition.broadcast() }
         condition.unlock()
         for url in doomed {
             try? FileManager.default.removeItem(at: url)
@@ -1127,6 +1268,14 @@ final class SegmentCache: @unchecked Sendable {
         return _highestStoredIndex
     }
 
+    /// Segments ever stored or adopted, never reduced by pruning or a restart. The revive budgets
+    /// read it as "the session produced something since the last death".
+    var totalStoredCount: Int {
+        condition.lock()
+        defer { condition.unlock() }
+        return _totalStoredCount
+    }
+
     /// Largest K such that every index in [startIdx ... K] is resident, walking forward until the first
     /// gap. Returns startIdx - 1 when startIdx itself is absent (nothing cached from there). Used to
     /// express the disk read-ahead frontier as a segment index. Thread-safe.
@@ -1214,6 +1363,69 @@ final class SegmentCache: @unchecked Sendable {
         condition.lock()
         defer { condition.unlock() }
         return _parkedSinceStore
+    }
+
+    /// AE#1109: what a producer writing on one axis may keep from the resident run at an index.
+    struct KeepableRun: Equatable, Sendable {
+        /// Last index of the run that qualifies.
+        let frontier: Int
+        /// The resident segment right after it that does not qualify (written on another axis, the
+        /// first segment of its epoch, or of unknown lineage), nil when the run simply ends.
+        let breaker: Int?
+    }
+
+    /// AE#1109: the run of resident segments from `index` that a producer writing on `axis` could only
+    /// reproduce, or nil when `index` itself is not such a segment. The walk stops at the first hole,
+    /// at the first segment that does not qualify, or after `limit`.
+    ///
+    /// A segment written on another axis, or one that opened its epoch (a gate that opened below its
+    /// boundary and dropped the leading pictures before its keyframe), is not what this producer
+    /// would write there. Neither is a segment of unknown lineage.
+    func keepableResidentRun(from index: Int, axis: SegmentLineage.Axis,
+                             through limit: Int = .max) -> KeepableRun? {
+        condition.lock()
+        defer { condition.unlock() }
+        func qualifies(_ k: Int) -> Bool {
+            guard let lineage = lineages[k] else { return false }
+            return !lineage.opensEpoch && lineage.axis == axis
+        }
+        guard entries[index] != nil, qualifies(index) else { return nil }
+        var k = index + 1
+        while k <= limit, entries[k] != nil {
+            if !qualifies(k) { return KeepableRun(frontier: k - 1, breaker: k) }
+            k += 1
+        }
+        return KeepableRun(frontier: k - 1, breaker: nil)
+    }
+
+    /// AE#1109: evicts the segment that ends a kept run, so the consumer reaching it misses and the
+    /// provider restarts a producer there, instead of being served it as the continuation of the run.
+    /// Refused once the consumer has asked for it or anything past it.
+    @discardableResult
+    func dropForRecut(index: Int) -> Bool {
+        condition.lock()
+        guard !closed, currentTargetIndex < index, let url = entries.removeValue(forKey: index) else {
+            condition.unlock()
+            return false
+        }
+        _totalBytes -= entryBytes.removeValue(forKey: index) ?? 0
+        videoReaches.removeValue(forKey: index)
+        lineages.removeValue(forKey: index)
+        _evictionCount += 1
+        condition.broadcast()
+        condition.unlock()
+        try? FileManager.default.removeItem(at: url)
+        onResidentSetChanged?()
+        return true
+    }
+
+    /// AE#1109: sleeps until anything changes in the cache (a store, an eviction, a new consumer
+    /// target) or `timeout` passes. For a producer parked in front of a resident run.
+    func awaitChange(timeout: TimeInterval) {
+        condition.lock()
+        defer { condition.unlock() }
+        guard !closed else { return }
+        _ = condition.wait(until: Date().addingTimeInterval(timeout))
     }
 
     /// Reset before triggering a restart; previous producer's highWater would keep producerPassedAndPruned
@@ -1372,6 +1584,7 @@ final class SegmentCache: @unchecked Sendable {
                     _totalBytes -= bytes
                     entryBytes.removeValue(forKey: index)
                     videoReaches.removeValue(forKey: index)
+                    lineages.removeValue(forKey: index)
                     doomed.append(url)
                 }
             }
@@ -1401,6 +1614,7 @@ final class SegmentCache: @unchecked Sendable {
                     entryBytes.removeValue(forKey: k)
                     entries.removeValue(forKey: k)
                     videoReaches.removeValue(forKey: k)
+                    lineages.removeValue(forKey: k)
                     doomed.append(url)
                 }
             }
@@ -1413,6 +1627,7 @@ final class SegmentCache: @unchecked Sendable {
                 entryBytes.removeValue(forKey: k)
                 entries.removeValue(forKey: k)
                 videoReaches.removeValue(forKey: k)
+                lineages.removeValue(forKey: k)
                 doomed.append(url)
             }
         }
@@ -1517,11 +1732,29 @@ final class ProgressiveSegmentReader: @unchecked Sendable {
                 if fstat(fd, &sealedStat) == 0, sealedStat.st_size > offset { continue }
                 return .abandoned
             case .abandoned:
+                // The cache remembers only the last `sealedStagingMemory` seals, so a reader that sat
+                // behind a full AVPlayer buffer while the prefetch adopted that many more reads a
+                // finished segment as abandoned. The stored file being the one this descriptor holds
+                // says it was sealed, and adoption renames it as it stands, so its size is final.
+                if let sealedBytes = sealedSizeOfStoredFile() {
+                    if offset >= sealedBytes { return .finished }
+                    continue
+                }
                 return .abandoned
             }
             if Date() >= deadline { return .abandoned }
             Thread.sleep(forTimeInterval: pollInterval)
         }
+    }
+
+    /// The size of the segment stored at `index` when it is the very file this reader holds open,
+    /// nil when nothing is stored there or a later producer wrote a different file.
+    private func sealedSizeOfStoredFile() -> Int64? {
+        guard let url = cache?.peekURL(index: index) else { return nil }
+        var held = stat(), stored = stat()
+        guard fstat(fd, &held) == 0, stat(url.path, &stored) == 0,
+              held.st_dev == stored.st_dev, held.st_ino == stored.st_ino else { return nil }
+        return Int64(stored.st_size)
     }
 
     /// Reads to the seal, for a caller that needs the whole segment. nil when it was abandoned.
@@ -1535,4 +1768,23 @@ final class ProgressiveSegmentReader: @unchecked Sendable {
             }
         }
     }
+}
+
+/// AE#1109: how a producer wrote one stored segment.
+///
+/// Two producers of one session cut the same plan index into interchangeable bytes when they rebased
+/// it by the same shifts with the same audio delay, and the segment is not the one their epoch opened
+/// with. That is what lets a producer restarted below a resident band stop at the band instead of
+/// fetching the source again for segments the cache already holds.
+struct SegmentLineage: Equatable, Sendable {
+    struct Axis: Equatable, Sendable {
+        let videoShiftPts: Int64
+        let audioShiftPts: Int64
+        let audioDelaySeconds: Double
+    }
+
+    let axis: Axis
+    /// The producer's first segment. Its gate may have opened below the boundary, and its leading
+    /// pictures before the keyframe were dropped, so it is not what continuous production writes.
+    let opensEpoch: Bool
 }

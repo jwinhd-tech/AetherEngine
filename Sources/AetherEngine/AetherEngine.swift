@@ -72,6 +72,9 @@ public final class AetherEngine: ObservableObject {
                 backgroundActionOwed = true
             }
             settleOwedBackgroundAction()
+            if Self.stateChangeRequestsBackgroundDecision(from: oldValue, to: state) {
+                requestBackgroundDecision(.paused)   // audit LIF-202
+            }
             // A renderer path has no player for the Atmos output activator to observe; it follows this.
             atmosOutputActivator?.refresh()
             if let logTag { EngineLog.emit("[AetherEngine:\(logTag)] state=\(state)", category: .engine) }
@@ -337,6 +340,7 @@ public final class AetherEngine: ObservableObject {
         let id: UInt64
         let target: Double
         let origin: SeekEvent.Origin
+        var departure: Double? = nil
     }
 
     var programmaticSeekTicket: SeekTicket?
@@ -358,16 +362,17 @@ public final class AetherEngine: ObservableObject {
 
     /// Publishes one `SeekEvent` and logs it. The log line is the device-side record: a host that has not
     /// wired the stream still gets the same statement in `EngineLog`.
-    func emitSeekEvent(id: UInt64, origin: SeekEvent.Origin, outcome: SeekEvent.Outcome, target: Double) {
-        let event = SeekEvent(id: id, origin: origin, outcome: outcome, target: target)
+    func emitSeekEvent(id: UInt64, origin: SeekEvent.Origin, outcome: SeekEvent.Outcome, target: Double,
+                       departure: Double? = nil) {
+        let event = SeekEvent(id: id, origin: origin, outcome: outcome, target: target, departure: departure)
         EngineLog.emit("[AetherEngine] \(event)", category: .engine)
         seekEventSubject.send(event)
     }
 
     /// Opens a ticket and publishes its `.began`.
-    private func beginSeekTicket(origin: SeekEvent.Origin, target: Double) -> SeekTicket {
-        let ticket = SeekTicket(id: nextSeekEventID(), target: target, origin: origin)
-        emitSeekEvent(id: ticket.id, origin: origin, outcome: .began, target: target)
+    private func beginSeekTicket(origin: SeekEvent.Origin, target: Double, departure: Double? = nil) -> SeekTicket {
+        let ticket = SeekTicket(id: nextSeekEventID(), target: target, origin: origin, departure: departure)
+        emitSeekEvent(id: ticket.id, origin: origin, outcome: .began, target: target, departure: departure)
         return ticket
     }
 
@@ -376,7 +381,8 @@ public final class AetherEngine: ObservableObject {
     /// settled, so every terminal path must run through here.
     func closeSeekTicket(_ ticket: inout SeekTicket?, with outcome: SeekEvent.Outcome) {
         guard let open = ticket else { return }
-        emitSeekEvent(id: open.id, origin: open.origin, outcome: outcome, target: open.target)
+        emitSeekEvent(id: open.id, origin: open.origin, outcome: outcome, target: open.target,
+                      departure: open.departure)
         ticket = nil
     }
 
@@ -385,7 +391,8 @@ public final class AetherEngine: ObservableObject {
     /// source finally serves the target (AE#38 follow-up, the case a level signal cannot express).
     func reportSeekStalled() {
         guard let open = programmaticSeekTicket else { return }
-        emitSeekEvent(id: open.id, origin: open.origin, outcome: .stalled, target: open.target)
+        emitSeekEvent(id: open.id, origin: open.origin, outcome: .stalled, target: open.target,
+                      departure: open.departure)
     }
 
     /// Recomputes isSeeking/seekTarget from the in-flight flags. Idempotent to avoid redundant Combine emissions.
@@ -416,9 +423,9 @@ public final class AetherEngine: ObservableObject {
 
     /// Opens (or replaces) the deferred stash entry. A second stashed seek supersedes the first, matching
     /// `pendingPreReadySeek`'s own latest-wins rule.
-    func beginDeferredSeek(target: Double) {
+    func beginDeferredSeek(target: Double, departure: Double? = nil) {
         closeSeekTicket(&deferredSeekTicket, with: .superseded)
-        deferredSeekTicket = beginSeekTicket(origin: .deferred, target: target)
+        deferredSeekTicket = beginSeekTicket(origin: .deferred, target: target, departure: departure)
         setDeferredSeek(inFlight: true, target: target)
     }
 
@@ -442,8 +449,10 @@ public final class AetherEngine: ObservableObject {
     }
 
     /// Rejection path: the seek never reached a host, so it gets a standalone event and no `.began`.
-    func emitSeekRejected(_ reason: SeekEvent.Rejection, target: Double) {
-        emitSeekEvent(id: nextSeekEventID(), origin: .programmatic, outcome: .rejected(reason), target: target)
+    func emitSeekRejected(_ reason: SeekEvent.Rejection, target: Double,
+                          origin: SeekEvent.Origin = .programmatic, departure: Double? = nil) {
+        emitSeekEvent(id: nextSeekEventID(), origin: origin, outcome: .rejected(reason), target: target,
+                      departure: departure)
     }
 
     /// Complete the seek state after a late async recovery landing settled the clock through the
@@ -966,7 +975,7 @@ public final class AetherEngine: ObservableObject {
          software: softwareHost?.audioDelivery,
          // Neither audio-only host can reach video-only: AVPlayer owns the selection on the native
          // one, and the software one throws out of its load when the decoder does not open.
-         audioOnly: audioAVPlayerHost != nil ? .playerManaged : (audioHost != nil ? .decoded : nil))
+         audioOnly: audioAVPlayerActive ? .playerManaged : (audioHost != nil ? .decoded : nil))
     }
 
     /// Idempotent for the same reason as the route above. Logged on every change, including the drop
@@ -1009,7 +1018,7 @@ public final class AetherEngine: ObservableObject {
         case .software:
             return engineOwned(applied: softwareHost?.audioShapingApplied, delivery: softwareHost?.audioDelivery)
         case .audio:
-            if audioAVPlayerHost != nil { return false }
+            if audioAVPlayerActive { return false }
             return audioHost.flatMap { $0.audioShaping.isActive ? true : nil }
         }
     }
@@ -1041,13 +1050,29 @@ public final class AetherEngine: ObservableObject {
     }
 
     /// Master enable for background playback (iOS: PiP + background audio; tvOS: PiP keepalive). Default on.
-    public var backgroundPlaybackEnabled = true
+    /// On iOS it also picks the native AVPlayer's `audiovisualBackgroundPlaybackPolicy` (AE#1080).
+    public var backgroundPlaybackEnabled = true {
+        didSet { nativeHost?.backgroundAudioAllowed = backgroundPlaybackEnabled }
+    }
 
     /// Whether renderer paths activate the shared audio session during load and interruption recovery.
     /// Disable before loading when the host owns activation across several inline players.
     /// The category is still declared once per process; pair with `deactivatesAudioSessionOnStop = false`
-    /// when the host also owns final deactivation. Native AVKit activation is unaffected.
+    /// when the host also owns final deactivation. The native path has its own switch,
+    /// `nativeAudioSessionActivationEnabled`.
     public var rendererAudioSessionActivationEnabled = true
+
+    /// AE#1110: activate the shared audio session on the native path too, after the play gate and right
+    /// before the first `play()` or the paused mount. Default `false`.
+    ///
+    /// Turn it on when the host mounts the bare `AVPlayerLayer` (`AetherPlayerSurface`, `nativePlayerLayer`)
+    /// instead of an `AVPlayerViewController`. AVKit's view activates per playback; without it the host had
+    /// to activate on its own, and it has no moment after the display mode switch but before `play()`. The
+    /// engine then activates at the same point the software path does (AE#1099), so the HDMI audio link is
+    /// negotiated with the panel already in its new mode. Only `setActive(true)`: the channel count stays
+    /// AVPlayer's to negotiate. The remote HLS bypass has no play gate and activates right before `play()`;
+    /// the end of an audio interruption and a remote Play reactivate too.
+    public var nativeAudioSessionActivationEnabled = false
 
     /// Keep a paused video session through background suspension instead of releasing its pipeline.
     /// Off by default: the system may invalidate decoders while suspended, requiring a reload.
@@ -1088,6 +1113,15 @@ public final class AetherEngine: ObservableObject {
     /// 0 restores the immediate teardown. Ignored on tvOS. Keep well under the ~30 s system allowance,
     /// the teardown itself needs ~3.5 s of drain before suspension.
     public var backgroundTeardownGraceSeconds: Double = 15
+
+    /// The longest an audio switch on the native path waits for the outgoing item's frame before it
+    /// swaps with nothing held (AE#711 follow-up). A paused item answers in about 20 ms where its
+    /// output vends paused frames; where it does not, the switch stands still for this long and
+    /// then shows black anyway. After one such miss the engine only probes for 0.15 s on later
+    /// switches, until a read succeeds again. A host can still shorten the wait, or set 0 to hold
+    /// nothing on the native path. Values above 3 s are read as 3 s. The Dolby Vision holds and the
+    /// software path have their own bounds.
+    public var heldPictureFrameWaitSeconds: Double = AetherEngine.defaultHeldPictureFrameWaitSeconds
 
     /// #127: true once the active session's transport is ready to accept seeks and report real time
     /// (native: AVPlayerItem readyToPlay; SW/audio hosts publish readiness at session start). Hosts
@@ -1192,6 +1226,9 @@ public final class AetherEngine: ObservableObject {
         var seconds: Double
         var origin: SeekOrigin
         var exact = false
+        /// AE#1088: where the playhead stood when the seek was asked for. The stash publishes the target
+        /// on the clock, so the replay cannot read this back from `currentTime`.
+        var departure: Double? = nil
     }
     var pendingPreReadySeek: PendingPreReadySeek?
     /// AE#446 round 4: what separates the CURRENT item's own timeline from the session's, in seconds.
@@ -1265,6 +1302,7 @@ public final class AetherEngine: ObservableObject {
             #if os(macOS)
             updatePictureInPictureAspect()
             #endif
+            if oldValue != softwareDisplaySize { refreshFillTransform() }
         }
     }
     #if os(macOS)
@@ -1311,28 +1349,35 @@ public final class AetherEngine: ObservableObject {
     }
     /// True between didEnterBackground and didBecomeActive; gates the pause-while-backgrounded teardown
     /// (iOS) and the PiP-closed-while-backgrounded teardown (tvOS). Never set on macOS.
-    private var isBackgrounded = false
+    var isBackgrounded = false
     /// Audit CORE-2: didEnterBackground (or a background PiP close) ran while a load or seek was in flight.
-    private var backgroundActionOwed = false
+    var backgroundActionOwed = false
     /// Audit LIF-101: the generation of the `load()` or `reloadWithAudioOverride` still running. A
     /// load passes through `.paused` long before it returns (native readiness during the play gate),
     /// so its state cannot say whether it settled; this can.
-    private var loadInFlightGeneration: UInt64? {
+    var loadInFlightGeneration: UInt64? {
         didSet { if loadInFlightGeneration != oldValue { resumeLoadSettleWaiters() } }
     }
+    /// AE#1117: a host `play()` that arrived while a fresh `load()` was running. Only the load's
+    /// exit acts on it (`settlePlayRequestedDuringLoad`), so one load never decides twice. A `pause()`
+    /// withdraws it. Cleared by a new load (a reroute keeps it) and by `stop()`.
+    var playRequestedDuringLoad = false
     /// AE#1061: picks parked until the load in flight returns. See `awaitLoadInFlightSettled`.
-    private var loadSettleWaiters: [CheckedContinuation<Void, Never>] = []
-    /// Test seam for the owed background decision on a platform without an app lifecycle.
-    var owedBackgroundPolicyForTesting: (@MainActor (AetherEngine) async -> Void)?
+    var loadSettleWaiters: [CheckedContinuation<Void, Never>] = []
+    /// Test seam: runs in place of the platform's execution of every background decision that has a
+    /// step to take, on a platform without an app lifecycle.
+    var backgroundPolicyForTesting: (@MainActor (AetherEngine) async -> Void)?
+    /// Test seam: sees every decision the background funnel makes, with what asked for it.
+    var backgroundDecisionObserverForTesting: (@MainActor (BackgroundTrigger, BackgroundDecision) -> Void)?
     #if os(iOS)
     /// #127: pending grace-window teardown (sleep task + the background-task assertion holding it).
-    private var backgroundGraceTask: Task<Void, Never>?
-    private var backgroundGraceAssertion: UIBackgroundTaskIdentifier = .invalid
+    var backgroundGraceTask: Task<Void, Never>?
+    var backgroundGraceAssertion: UIBackgroundTaskIdentifier = .invalid
     #endif
     /// Armed by an audio-session interruption that paused an intent-to-play session; fires play()
     /// on interruption end (see the observer in setupLifecycleObservers). Disarmed by user pause()
     /// and stopInternal().
-    private var resumeAfterInterruption = false
+    var resumeAfterInterruption = false
     /// True between an audio-session interruption's BEGAN and ENDED. See `AetherEngine+InterruptionGuard.swift`.
     var audioInterruptionActive = false
     /// A `play()` pressed while an interruption was active on a renderer path, held until it ends.
@@ -1605,7 +1650,10 @@ public final class AetherEngine: ObservableObject {
         case .replay:
             pendingPreReadySeek = nil
             EngineLog.emit("[AetherEngine] replaying seek stashed during load to \(String(format: "%.2f", pending.seconds))s (#178)", category: .engine)
-            Task { @MainActor in await self.seek(to: pending.seconds, origin: pending.origin, exact: pending.exact) }
+            Task { @MainActor in
+                await self.seek(to: pending.seconds, origin: pending.origin, exact: pending.exact,
+                                departure: pending.departure)
+            }
         }
     }
 
@@ -1627,7 +1675,9 @@ public final class AetherEngine: ObservableObject {
 
     /// Decoded cues for the active subtitle source (sidecar or embedded side-demuxer). When
     /// `LoadOptions.prepareNativeSubtitles` is set, cues also flow into NativeSubtitleCueStore for mov_text injection (#55).
-    @Published public internal(set) var subtitleCues: [SubtitleCue] = []
+    @Published public internal(set) var subtitleCues: [SubtitleCue] = [] {
+        didSet { scheduleBitmapTextRecognition() }   // AE#1114
+    }
     /// #100: per-channel holdback for PGS cues arriving behind the playhead (catch-up bursts after
     /// side-reader starvation). Reset wherever the cue arrays reset (track switch, seek re-anchor,
     /// clear, load/stop) so a hold can never leak across subtitle sessions.
@@ -1658,6 +1708,11 @@ public final class AetherEngine: ObservableObject {
     /// AE#973: runs on a software host that has loaded and not yet started its loops. A paused mount
     /// starts them for the first frame, so a hook installed after `load` returns can miss it.
     var softwareHostLoadedForTesting: (@MainActor (SoftwarePlaybackHost) -> Void)?
+    /// AE#1099: runs where a renderer path asks for its audio session, on every platform, so the order
+    /// against the software host build and the play gate is observable without a session.
+    var rendererAudioActivationForTesting: (@MainActor () -> Void)?
+    /// AE#1110: the same for the native path's activation after its play gate.
+    var nativeAudioActivationForTesting: (@MainActor () -> Void)?
     /// AE#628: lets a test drive the drain tick with a real decoder but no playback session.
     var subtitleDrainDecoderFactoryForTesting: ((Int32) -> EmbeddedSubtitleDecoder?)?
     #endif
@@ -1723,6 +1778,17 @@ public final class AetherEngine: ObservableObject {
     /// monotonic for the engine's lifetime is collision-proof and needs no coordination with the many
     /// array-clear sites.
     var nextRetainedSubtitleCueID: Int = 0
+    /// AE#1114: the loop reading bitmap cue text for the overlay, nil while idle. The generation
+    /// moves on load and stop, so a loop or a reading from the previous session writes nothing.
+    var bitmapTextRecognitionTask: Task<Void, Never>?
+    var bitmapTextRecognitionGeneration: UInt64 = 0
+    var bitmapTextFirstReadLogged = false
+    /// Counts sidecar installs per channel, so a pending reading can tell its sidecar from a later one.
+    var sidecarBitmapSourceEpochs: [SubtitleChannel: UInt64] = [:]
+    #if DEBUG
+    /// Stands in for Vision in tests, so they drive the plumbing and not the OS's model cache.
+    var bitmapTextRecognizerForTesting: (@Sendable (CGImage, String?) -> SubtitleRecognizedText)?
+    #endif
     nonisolated static let subtitleDrainLeadSeconds: Double = 60
     /// #362: how far the forward prefetch (#151) parks BEYOND the drain window's forward edge.
     ///
@@ -1802,7 +1868,9 @@ public final class AetherEngine: ObservableObject {
     @Published public internal(set) var secondarySidecarASSHeader: String? = nil
 
     /// Cues for the secondary subtitle track (#47). Text and supported bitmap codecs; independent of primary.
-    @Published public internal(set) var secondarySubtitleCues: [SubtitleCue] = []
+    @Published public internal(set) var secondarySubtitleCues: [SubtitleCue] = [] {
+        didSet { scheduleBitmapTextRecognition() }   // AE#1114
+    }
     @Published public internal(set) var isLoadingSecondarySubtitles: Bool = false
     @Published public internal(set) var isSecondarySubtitleActive: Bool = false
 
@@ -1837,7 +1905,8 @@ public final class AetherEngine: ObservableObject {
     }
 
     /// True once the NativeSubtitleCueStore has at least one cue for the native mov_text track (#55).
-    /// Use to gate the AVMediaSelection picker (PiP/AirPlay). Cleared by clearSubtitle and stopInternal.
+    /// Use to gate the AVMediaSelection picker (PiP/AirPlay). Reset by stopInternal; subtitles-off keeps it,
+    /// because the stores keep their cues (AE#1052).
     @Published public internal(set) var nativeSubtitleRenditionAvailable: Bool = false
 
     /// True when the SERVED playlist is the master, false when the media playlist is served. Mirrors the
@@ -1858,6 +1927,12 @@ public final class AetherEngine: ObservableObject {
     /// when `LoadOptions.prepareNativeSubtitles` is set; empty otherwise. Cleared on stop/load.
     /// Hosts use this to populate a picker and call `setNativeSubtitleSelected(track:)`.
     @Published public internal(set) var nativeSubtitleTracks: [NativeSubtitleTrack] = []
+
+    /// AE#1141: where the native subtitle selection stands, so a host that follows AVKit's subtitle
+    /// menu can tell the engine emptying the selection on its way to a select from the viewer picking
+    /// Off, and learns when a pick was refused. Treat an empty legible selection as Off only while
+    /// `emptySelectionMeansOff` holds. Reset to `.idle` by `load()` and `stop()`.
+    @Published public internal(set) var nativeSubtitleSelectionState: NativeSubtitleSelectionState = .idle
 
     /// Ordinal of the native subtitle rendition marked DEFAULT=YES in the master, resolved from
     /// `LoadOptions.preferredSubtitleLanguages` (fallback 0). A programmatically-selected legible track only
@@ -1923,6 +1998,13 @@ public final class AetherEngine: ObservableObject {
     /// One subscription per engine, no replay.
     public let liveSourceReplayExhausted = PassthroughSubject<Void, Never>()
 
+    /// A seek before a `LoadOptions.timelineOrigin` stream's first segment, in item seconds. The engine
+    /// does not perform it: that part of the item is not in the stream, and AVPlayer parked in the gap
+    /// stays at rate 0. The host reopens the stream at the target (a new server session, a new load).
+    /// Sent for the host's own seeks and for jumps the engine did not make (AVKit, Control Center, the
+    /// lock screen). One subscription per engine, no replay.
+    public let timelineGapSeek = PassthroughSubject<Double, Never>()
+
     /// Resume a parked live source without replacing the consumer item, DVR cache or replay
     /// evidence. Returns true when the retained session accepted the retry or has a retry in flight;
     /// false when this route cannot continue it. Calls coalesce; the host owns retry timing.
@@ -1981,18 +2063,44 @@ public final class AetherEngine: ObservableObject {
         get { _videoGravity }
         set {
             _videoGravity = newValue
-            // Most tvOS hosts use AVPlayerViewController, which mounts its own AVPlayerLayer.
-            // Still correct for hosts that use the engine's layer directly and for the SW displayLayer.
-            nativeHost?.playerLayer.videoGravity = newValue
-            softwareHost?.displayLayer.videoGravity = newValue
-            #if DualLayerDolbyVision
-            dualLayerOutputRoute?.setVideoGravity(newValue)
-            #endif
-            // The PiP fit depends on the gravity and no layout pass follows a change.
-            if softwareHost != nil { boundView?.refreshHostedLayerFrame() }
+            applyEffectiveVideoGravity()
         }
     }
     var _videoGravity: AVLayerVideoGravity = .resizeAspect
+
+    /// The part of the picture that should cover the bound view, normalized to the frame (a
+    /// `PictureArea.rect`), or nil for plain `videoGravity` behaviour (Sodalite#118). While set, the
+    /// engine's own layers lay out `.resizeAspect` and the bound `AetherPlayerView` zooms them with
+    /// `PictureFillGeometry`, so a 2.39 film painted into a 16:9 raster fills a 16:9 screen. A host
+    /// that renders through AVKit applies the same geometry to AVKit's layer itself.
+    public private(set) var fillPictureArea: CGRect?
+
+    public func setFillPictureArea(_ area: CGRect?, animated: Bool = false) {
+        guard area != fillPictureArea else { return }
+        fillPictureArea = area
+        applyEffectiveVideoGravity()
+        refreshFillTransform(animated: animated)
+    }
+
+    /// `.resizeAspect` while a fill area zooms the picture, the host's gravity otherwise.
+    var effectiveVideoGravity: AVLayerVideoGravity { fillPictureArea == nil ? _videoGravity : .resizeAspect }
+
+    private func applyEffectiveVideoGravity() {
+        let gravity = effectiveVideoGravity
+        // Most tvOS hosts use AVPlayerViewController, which mounts its own AVPlayerLayer.
+        // Still correct for hosts that use the engine's layer directly and for the SW displayLayer.
+        nativeHost?.playerLayer.videoGravity = gravity
+        softwareHost?.displayLayer.videoGravity = gravity
+        #if DualLayerDolbyVision
+        dualLayerOutputRoute?.setVideoGravity(gravity)
+        #endif
+        // The PiP fit depends on the gravity and no layout pass follows a change.
+        if softwareHost != nil { boundView?.refreshHostedLayerFrame() }
+    }
+
+    func refreshFillTransform(animated: Bool = false) {
+        boundView?.setFill(area: fillPictureArea, softwarePresentationSize: softwareDisplaySize, animated: animated)
+    }
 
     // MARK: - Capabilities
 
@@ -2293,7 +2401,9 @@ public final class AetherEngine: ObservableObject {
     /// Attaches nativeHost.playerLayer or softwareHost.displayLayer to the bound view. No-op when no host.
     func presentCurrentLayer() {
         guard let view = boundView else { return }
-        defer { updatePictureFit() }
+        // The fill travels with the layer: a surface it falls back to after an unbind or a takeover
+        // was detached once and lost it.
+        defer { updatePictureFit(); refreshFillTransform() }
         if let host = nativeHost {
             view.attach(host.playerLayer)
             view.attachOverlay(dualLayerOutputLayer)
@@ -2800,6 +2910,10 @@ public final class AetherEngine: ObservableObject {
     /// would be lost at the next audio-track switch or background return.
     func setLoadedAudioDelay(_ seconds: Double) { loadedOptions.audioDelaySeconds = seconds }
 
+    /// #853: the narrow write for a correction of `inverseTelecine`. The session keeps its own decision;
+    /// the loads the engine later builds from these options (a title switch, the ingest reroute) take this.
+    func setLoadedInverseTelecine(_ mode: InverseTelecineMode) { loadedOptions.inverseTelecine = mode }
+
     /// AE#923: the narrow write for `setAudioShaping`, for the same reason as the delay above.
     func setLoadedAudioShaping(_ shaping: AudioShaping) { loadedOptions.audioShaping = shaping }
 
@@ -2894,15 +3008,52 @@ public final class AetherEngine: ObservableObject {
     /// attach and the `pasp` the loopback fMP4 carries.
     public private(set) var sourceVideoPixelAspectRatio: Double = 1
 
-    /// MKV font attachments from the probe. Hosts write these to disk for ASS renderer font config (AetherEngine#30).
-    /// Not @Published and not in SourceProbe: payloads are 10-30 MB and only playback hosts need them.
-    public private(set) var fontAttachments: [FontAttachment] = []
+    /// MKV font attachments. Hosts write these to disk for ASS renderer font config (AetherEngine#30).
+    /// Not in SourceProbe: payloads are 10-30 MB and only playback hosts need them.
+    ///
+    /// AE#1129: by default they arrive after the first frame, read by a second reader, so a host
+    /// observes `$fontAttachments` rather than reading it once at load. Empty until then, and for good
+    /// under `LoadOptions.skipsContainerAttachments`. `readsContainerAttachmentsAtOpen` restores the
+    /// read at open, where the list is complete when `load()` returns.
+    @Published public private(set) var fontAttachments: [FontAttachment] = []
+
+    /// Where this load reads its Matroska attachments (AE#1129), resolved once per load before the first
+    /// open. `playbackOpenProfile(options:)` reads it, so every open of the session agrees.
+    var attachmentReadPlan: AttachmentReadPlan = .skip
+    var deferredAttachmentTask: Task<Void, Never>?
+    var deferredAttachmentDemuxer: Demuxer?
+    /// Identifies the side read that may still publish; replaced by every start and cleared with the item.
+    var deferredAttachmentToken: UUID?
+    /// Test seam: holds the side read between registering its demuxer and opening it, so a test can
+    /// stop the session in that window. Zero in production.
+    var deferredAttachmentReadDelayNanosForTesting: UInt64 = 0
+    /// How long the side read waits after the first frame for playback to build its cushion
+    /// (`AetherEngine.deferredAttachmentBufferSeconds`). 10 s; tests set 0.
+    var deferredAttachmentCushionWaitNanos: UInt64 = 10_000_000_000
+
+    /// AE#1129: the side read's results land here, on the session that started it. A cover only fills a
+    /// `metadata` that has none, so a container tag is never replaced.
+    func publishDeferredAttachments(fonts: [FontAttachment], artwork: Data?) {
+        if !fonts.isEmpty { fontAttachments = fonts }
+        if let artwork, let current = metadata, current.artworkData == nil {
+            metadata = MediaMetadata(title: current.title, artist: current.artist, album: current.album,
+                                     artworkData: artwork)
+        }
+    }
 
     /// Latched at load; reused by audio-track-switch reload to re-derive activeVideoDecoder without re-probing.
     /// Reset to AV_CODEC_ID_NONE in stopInternal.
     var lastDetectedVideoCodec: AVCodecID = AV_CODEC_ID_NONE
     /// Preserved through same-source reloads; cleared when the session stops.
     var lastRequiresDeinterlaceWarmup = false
+    /// #853: whether this session runs inverse telecine. Preserved through same-source reloads (the load
+    /// that decided it also chose the display rate); cleared when the session stops.
+    var lastInverseTelecine = false
+    /// #853: the last load's cadence sample; nil when no sample ran (not a candidate, `.force`, a rebuild).
+    var lastInverseTelecineVerdict: TelecineCadenceProbe.Verdict?
+    /// #853: the refresh rate the last load asked the display for, for tests on platforms where the
+    /// criteria write does nothing (macOS).
+    var lastRequestedDisplayRate: Double?
     /// AE#1070: set when the declared-interlace rule decided this session's route, to whether a video
     /// receiver held the AirPlay route at that load (true: native, so the receiver gets a picture; false:
     /// the software deinterlacer). nil when interlace had no say. Cleared in stopInternal.
@@ -2972,13 +3123,21 @@ public final class AetherEngine: ObservableObject {
     /// AE#1052: bumped by every native selection, so a pre-fill that outlived its request stops.
     var nativeSubtitleSelectGeneration: UInt64 = 0
 
-    /// Whole-file decode tasks filling native stores for load-declared external tracks (#88).
-    var externalNativeStoreFillTask: Task<Void, Never>? = nil
+    /// AE#1141: the pick a reload carries across its own stop, so the state reads `preparing` until
+    /// the replay lands instead of `idle` while the rebuilt item has no selection yet.
+    var nativeSubtitleSelectionCarry: Int?
+
+    /// Whole-file decodes filling native stores for load-declared external tracks (#88), one at a
+    /// time, the picked track first (AE#984).
+    let externalNativeStoreFillQueue = ExternalSubtitleFillQueue()
 
     /// Phase D: OCR worker state. Armed while the active subtitle is a needsOCR table entry;
     /// cursors/pending persist across deselect/reselect (no re-recognition of covered regions)
     /// and reset only on load/stop.
     var subtitleOCRArmedOrdinal: Int?
+    /// AE#1052: the store the armed worker counts as filling, held so a cancel after a new load
+    /// releases the old session's store and not whatever now sits at that ordinal.
+    var subtitleOCRArmedStore: NativeSubtitleCueStore?
     var subtitleOCRWorkerTask: Task<Void, Never>?
     var subtitleOCRBatchInFlight = false
     var subtitleOCRSidecarFillTask: Task<Void, Never>?
@@ -3027,9 +3186,15 @@ public final class AetherEngine: ObservableObject {
     /// every live source, every source without declared sidecars, and every refused rewrite.
     var remoteHLSSubtitleProxy: RemoteHLSSubtitleProxy.Prepared?
 
+    /// AE#984 R2: moves with every pick of an injected rendition, so a pick still waiting for its
+    /// sidecar sees that a newer one took over and never selects.
+    var injectedRenditionSelectGeneration: UInt64 = 0
+
     /// AE#616: measures how far AVPlayer's item time leads the presented frame on the bypass, off the
     /// injected renditions. Nil whenever `remoteHLSSubtitleProxy` serves none.
     var remoteHLSCueClock: RemoteHLSCueClockObserver?
+    /// `LoadOptions.timelineOrigin`: reports jumps into the gap the engine did not make.
+    var timelineGapObserver: TimelineGapObserver?
 
     /// AE#616: the last offset `remoteHLSCueClock` measured, subtracted from item time to publish
     /// `sourceTime`. Zero on every other path and until the first injected line is presented.
@@ -3316,6 +3481,62 @@ public final class AetherEngine: ObservableObject {
         host.play()
     }
 
+    /// AE#459: the one place the process learns that the panel refuses HDR masters. Called by the
+    /// reactive fallback and, since AE#1143, by the #35 readiness gate when it ends on the media
+    /// playlist after a display rejection. The gate used to fall back without it, so every later HDR
+    /// load on that panel ran the whole escalation again (14 s, then 26 s, measured on an Apple TV 4K
+    /// behind a cable that could not carry the HDR link).
+    @MainActor
+    ///
+    /// Call it before the fallback swaps to the media playlist: it forgets the panel proof, and the
+    /// reloaded session must not read it. The gate passes the display state it read at the refusal; the
+    /// reactive path reads it here, one main-actor hop after the failure.
+    func latchPanelRefusalIfDue(code: Int, session: HLSVideoEngine,
+                                eligibleAtRefusal: Bool? = nil, switchingAtRefusal: Bool? = nil) {
+        // AE#459: the display answered. Display-rejection codes only, never the -1002 parse failure.
+        // AE#535: and only for an HDR master on an HDR-eligible display, or the answer is about the window.
+        if MasterFallbackDecision.isDisplayRejectionCode(code), !Self.panelRefusedHDRMaster {
+            let eligibleNow = eligibleAtRefusal ?? AVPlayer.eligibleForHDRPlayback
+            let switching = switchingAtRefusal ?? displayCriteria.displayModeSwitchInProgress
+            if !session.servedSourceIsHDR {
+                EngineLog.emit(
+                    "[DisplayCriteria] SDR master refused (code=\(code)); this item falls back, "
+                    + "an SDR refusal does not latch the HDR route (#535)",
+                    category: .engine)
+            } else if MasterFallbackDecision.shouldLatchPanelRefusal(
+                code: code, servedMasterIsHDR: true, displayEligibleForHDRNow: eligibleNow,
+                displaySwitchInProgress: switching,
+                panelEngagesHDROnDemand: HLSVideoEngine.builtInPanelEngagesOnDemand,
+                hostAssertsPanelHDR: loadedOptions.panelIsInHDRMode) {
+                Self.panelRefusedHDRMaster = true
+                // A display that refused an HDR master no longer vouches for the HDR proof either. Both
+                // callers latch before their fallback reloads, so that session cannot read the proof.
+                DisplayCriteriaController.forgetPanelProof("a refused HDR master")
+                EngineLog.emit(
+                    "[DisplayCriteria] panel refused an HDR master (code=\(code)); this process "
+                    + "routes HDR sources media-direct until it returns from the background (#588)",
+                    category: .engine)
+            } else if loadedOptions.panelIsInHDRMode {
+                EngineLog.emit(
+                    "[DisplayCriteria] HDR master refused (code=\(code)) while the host asserts the "
+                    + "panel presents HDR; this item falls back, the process does not latch the refusal (#887)",
+                    category: .engine)
+            } else if HLSVideoEngine.builtInPanelEngagesOnDemand {
+                EngineLog.emit(
+                    "[DisplayCriteria] HDR master refused (code=\(code)) on a panel that engages HDR "
+                    + "on demand; this item falls back, later titles still offer the master (#849)",
+                    category: .engine)
+            } else {
+                EngineLog.emit(
+                    "[DisplayCriteria] HDR master refused (code=\(code)) while the display reads "
+                    + "hdrEligible=\(eligibleNow ? "yes" : "no") switching=\(switching ? "yes" : "no") "
+                    + "(#535, #667); this item falls back, the process does not latch the refusal; "
+                    + displayCriteria.criteriaHoldingDescription,
+                    category: .engine)
+            }
+        }
+    }
+
     /// Last-resort consumer revival (#93 residual): device-proven that after a -15628 errorLog
     /// the nudge seek reaches AVPlayer (rate re-asserts) yet its media loader stays dead, zero
     /// GETs follow. Only a fresh AVPlayerItem resets the loader, the same effect as the user's
@@ -3345,48 +3566,7 @@ public final class AetherEngine: ObservableObject {
         session.notePanelPresentsHDR(false)   // AE#1018: the fold resumes at the next keyframe
         masterRefusedByDisplay = MasterFallbackDecision.isDisplayRejectionCode(rejection.code)
             && session.servedSourceIsHDR
-        // AE#459: the display answered. Display-rejection codes only, never the -1002 parse failure.
-        // AE#535: and only for an HDR master on an HDR-eligible display, or the answer is about the window.
-        if MasterFallbackDecision.isDisplayRejectionCode(rejection.code), !Self.panelRefusedHDRMaster {
-            let eligibleNow = AVPlayer.eligibleForHDRPlayback
-            let switching = displayCriteria.displayModeSwitchInProgress
-            if !session.servedSourceIsHDR {
-                EngineLog.emit(
-                    "[DisplayCriteria] SDR master refused (code=\(rejection.code)); this item falls back, "
-                    + "an SDR refusal does not latch the HDR route (#535)",
-                    category: .engine)
-            } else if MasterFallbackDecision.shouldLatchPanelRefusal(
-                code: rejection.code, servedMasterIsHDR: true, displayEligibleForHDRNow: eligibleNow,
-                displaySwitchInProgress: switching,
-                panelEngagesHDROnDemand: HLSVideoEngine.builtInPanelEngagesOnDemand,
-                hostAssertsPanelHDR: loadedOptions.panelIsInHDRMode) {
-                Self.panelRefusedHDRMaster = true
-                // A display that refused an HDR master no longer vouches for the HDR proof either. Cleared
-                // here, before the fallback below reloads, so that session cannot read the proof.
-                DisplayCriteriaController.forgetPanelProof("a refused HDR master")
-                EngineLog.emit(
-                    "[DisplayCriteria] panel refused an HDR master (code=\(rejection.code)); this process "
-                    + "routes HDR sources media-direct until it returns from the background (#588)",
-                    category: .engine)
-            } else if loadedOptions.panelIsInHDRMode {
-                EngineLog.emit(
-                    "[DisplayCriteria] HDR master refused (code=\(rejection.code)) while the host asserts the "
-                    + "panel presents HDR; this item falls back, the process does not latch the refusal (#887)",
-                    category: .engine)
-            } else if HLSVideoEngine.builtInPanelEngagesOnDemand {
-                EngineLog.emit(
-                    "[DisplayCriteria] HDR master refused (code=\(rejection.code)) on a panel that engages HDR "
-                    + "on demand; this item falls back, later titles still offer the master (#849)",
-                    category: .engine)
-            } else {
-                EngineLog.emit(
-                    "[DisplayCriteria] HDR master refused (code=\(rejection.code)) while the display reads "
-                    + "hdrEligible=\(eligibleNow ? "yes" : "no") switching=\(switching ? "yes" : "no") "
-                    + "(#535, #667); this item falls back, the process does not latch the refusal; "
-                    + displayCriteria.criteriaHoldingDescription,
-                    category: .engine)
-            }
-        }
+        latchPanelRefusalIfDue(code: rejection.code, session: session)
         session.markServingMediaAfterFallback()
         nativeSubtitleRenditionsServed = false
         // #227: while AirPlaying, the item under the rejection is the LAN-IP URL; `mediaPlaylistURL` is the
@@ -3432,6 +3612,27 @@ public final class AetherEngine: ObservableObject {
     /// site cannot silently bypass the flag.
     nonisolated static func loadPerformsAutostart(_ options: LoadOptions) -> Bool {
         options.autoplay
+    }
+
+    /// AE#1117: whether the load's exit owes the session the play press held during it. An
+    /// autostarting load started itself; a paused mount that ended paused, or still `.loading` (the
+    /// remote HLS bypass returns before readiness), gets the press.
+    nonisolated static func heldPlayIsOwedAtLoadExit(autostarted: Bool, state: PlaybackState) -> Bool {
+        guard !autostarted else { return false }
+        return state == .paused || state == .loading
+    }
+
+    /// AE#1117: whether a host `play()` waits for the load in flight instead of reaching the transport.
+    /// Forwarded, it started AVPlayer before the play gate (a display switch could still be running)
+    /// and wrote `.playing` 30 ms into a load with no item mounted, so a host spinner fell 2 s before
+    /// the first frame. A session-preserving rebuild is left out: it parks the press through
+    /// `recordTransportDuringRebuild` and resumes from that.
+    nonisolated static func playWaitsForLoad(
+        state: PlaybackState, loadInFlight: Bool, sessionPreservingReload: Bool
+    ) -> Bool {
+        guard loadInFlight, !sessionPreservingReload else { return false }
+        // `.paused` too: a paused mount settles there at readiness, before its play gate ends.
+        return state == .loading || state == .paused
     }
 
     /// AE#1000: whether item readiness settles a load `.loading -> .paused`. Only a paused mount: an
@@ -3546,6 +3747,15 @@ public final class AetherEngine: ObservableObject {
             : Self.startupGateInitialSeconds
         var attempt = 1
         var dataWaitRounds = 0
+        // AE#1143: the display rejection a master attempt failed with, and the display state at that
+        // moment. Read right after each wait, because the next swap replaces the item, and the AE#535 /
+        // AE#667 guards have to judge the refusal's moment, not the fallback's seconds later.
+        var refusal: (code: Int, eligible: Bool, switching: Bool)?
+        func noteRefusal() {
+            if let code = host.startupDisplayRejectionCode {
+                refusal = (code, AVPlayer.eligibleForHDRPlayback, displayCriteria.displayModeSwitchInProgress)
+            }
+        }
         while true {
             // Attempt 1 plays the item the load path already created; later attempts replay it fresh.
             host.play()
@@ -3554,6 +3764,7 @@ public final class AetherEngine: ObservableObject {
                 : Self.startupGateReloadSeconds
             let outcome = await host.awaitStartupReadiness(timeoutSeconds: timeout)
             try checkLoadCurrent(gen)
+            noteRefusal()
 
             // AE#169 round 3: the data-wait exists for a first segment still being produced. A pump
             // that already exited with nothing served (tail resume onto an unproducible final
@@ -3573,7 +3784,8 @@ public final class AetherEngine: ObservableObject {
                 masterAlreadyFellBack: masterFallbackUsed,
                 hasMediaFallbackURL: session.mediaPlaylistURL != nil,
                 dataWaitRounds: dataWaitRounds,
-                productionFinished: productionFinished
+                productionFinished: productionFinished,
+                refusedByDisplay: refusal != nil
             ) {
             case .proceed:
                 return
@@ -3605,7 +3817,7 @@ public final class AetherEngine: ObservableObject {
                     + "\(StartupReadinessGate.masterAttempts), link may still be warming) at "
                     + "\(String(format: "%.2f", position))s",
                     category: .session)
-                host.swapItem(url: airPlayHostSwapped(masterURL), startPosition: position)
+                host.swapItem(url: gateItemURL(masterURL), startPosition: position)
                 attempt += 1
 
             case .fallBackToMedia:
@@ -3613,17 +3825,25 @@ public final class AetherEngine: ObservableObject {
                 // master. It keeps HDR10 + subtitle renditions and, being plain hvc1 without DV signaling,
                 // may start where the cold DV handshake did not. This case is terminal (returns/throws),
                 // so it runs at most once per gate; no guard needed.
-                if let reducedURL = session.reducedHDRMasterPlaylistURL {
+                let masterVerdict = refusal.map { "the display refused the master (code=\($0.code))" }
+                    ?? "master never produced tracks"
+                // AE#1143: after a refusal the reduced master is only worth its 3 s when it differs from
+                // the refused one, i.e. when the master carried DV in SUPPLEMENTAL-CODECS. Otherwise it is
+                // the same HDR variant on the same panel.
+                if let reducedURL = session.reducedHDRMasterPlaylistURL,
+                   refusal == nil || session.masterCarriesSupplementalCodecs {
                     EngineLog.emit(
-                        "[AetherEngine] #35 readiness gate: master never produced tracks; trying the "
+                        "[AetherEngine] #35 readiness gate: \(masterVerdict); trying the "
                         + "HDR-preserving reduced master (subtitles preserved, DV dropped) at "
                         + "\(String(format: "%.2f", position))s",
                         category: .session)
-                    host.swapItem(url: airPlayHostSwapped(reducedURL), startPosition: position)
+                    host.swapItem(url: gateItemURL(reducedURL), startPosition: position)
                     host.play()
                     let reducedOutcome = await host.awaitStartupReadiness(
                         timeoutSeconds: Self.startupGateReloadSeconds)
                     try checkLoadCurrent(gen)
+                    // Its outcome latches nothing: one that starts is an HDR master the panel took, and a
+                    // refusal of it after a cold master failure may be the link still warming (#35).
                     if reducedOutcome == .ready {
                         EngineLog.emit(
                             "[AetherEngine] #35 readiness gate: reduced master started; HDR10 base and "
@@ -3637,15 +3857,23 @@ public final class AetherEngine: ObservableObject {
                 }
                 masterFallbackUsed = true
                 session.notePanelPresentsHDR(false)   // AE#1018
+                // AE#1143: a gate that ends here on a display rejection learned what the reactive path
+                // learns, so it latches the same way. A cold start that only failed or parked does not:
+                // the next title then still gets the DV master over a link that is warm by now (#35).
+                masterRefusedByDisplay = refusal != nil && session.servedSourceIsHDR
+                if let refusal {
+                    latchPanelRefusalIfDue(code: refusal.code, session: session,
+                                           eligibleAtRefusal: refusal.eligible, switchingAtRefusal: refusal.switching)
+                }
                 session.markServingMediaAfterFallback()
                 nativeSubtitleRenditionsServed = false
                 EngineLog.emit(
-                    "[AetherEngine] #35 readiness gate: master never produced tracks after "
-                    + "\(StartupReadinessGate.masterAttempts) attempts; falling back to the media "
+                    "[AetherEngine] #35 readiness gate: \(masterVerdict) after \(attempt) "
+                    + "attempt\(attempt == 1 ? "" : "s"); falling back to the media "
                     + "playlist at \(String(format: "%.2f", position))s (HDR10 base, DV upgrade "
                     + "dropped this session)",
                     category: .session)
-                host.swapItem(url: airPlayHostSwapped(mediaURL), startPosition: position)
+                host.swapItem(url: gateItemURL(mediaURL), startPosition: position)
                 host.play()
                 // Best-effort readiness confirm; the media playlist is the universal-compatible route.
                 // Clearing the gate (defer) lets a genuine residual media failure surface normally via
@@ -4263,8 +4491,33 @@ public final class AetherEngine: ObservableObject {
     var heldPictureAwaitsSoftwareHost = false
     /// Which route the last held picture came from, for the log line and the tests that pin it.
     var heldPictureLastRoute: String?
+    /// AE#1113: the outgoing picture a host keeps across its own next `load()`. A slot of its own, so
+    /// an audio-switch hold never lands on the host's surface and a load's release of that hold
+    /// leaves this one up. See `holdOutgoingPicture(on:)`.
+    weak var outgoingPictureView: AetherStillView?
+    var outgoingPictureWatches: Set<AnyCancellable> = []
+    var outgoingPictureTimers: [Task<Void, Never>] = []
+    var outgoingPictureToken = 0
+    var outgoingPictureShownAt: ContinuousClock.Instant?
+    var outgoingPictureSawNextFrame = false
+    var outgoingPictureLastRoute: String?
+    var outgoingPictureLastRelease: String?
+    /// How long the hold may stand after the next item's first frame before the engine takes it down
+    /// itself, and how long it may stand without one. Only tests change them.
+    var outgoingPictureGraceSeconds: Double = AetherEngine.heldPictureTimeoutSeconds
+    var outgoingPictureCapSeconds: Double = AetherEngine.outgoingPictureCapSecondsDefault
+    /// The stand-in's playlist budget (`RemoteHLSSubtitleProxy.budgetSeconds`). Only tests change it:
+    /// a test that holds the origin and stops the load mid-fetch races this clock, and on a loaded CI
+    /// runner the fetch timed out first and the load mounted the origin instead.
+    var remoteHLSStandInBudgetSeconds: TimeInterval = RemoteHLSSubtitleProxy.budgetSeconds
+    /// PR #1082 follow-up: the last native read came back empty after its full wait, so the next one
+    /// only probes. See `heldPictureFrameWait(seconds:afterMiss:)`.
+    var heldPictureNativeReadMissed = false
     private var pendingAudioSelection: Int?
     private var audioSelectionEpoch = UUID()
+    /// Audit LIF-208: bumped by every `selectTitle`, so of the picks queued behind a load only the
+    /// newest rebuilds.
+    private var titleSelectionToken: UInt64 = 0
 
     private func cancelPendingAudioSelection() {
         audioSelectionEpoch = UUID()
@@ -4695,6 +4948,8 @@ public final class AetherEngine: ObservableObject {
         evidence: String
     ) async throws -> HLSVODIngestReroute {
         guard !options.isLive else { return .notTaken }
+        // The gap a timeline origin needs lives in the relay's playlists, which only the bypass has.
+        guard options.effectiveTimelineOrigin == nil else { return .notTaken }
         let acceptance: HLSVODIngestReader.Acceptance =
             options.preferredDecodePath == .software ? .anyMPEGTS : .hevcInMPEGTS
         guard let reader = try await HLSVODIngestReader.makeIfMPEGTS(
@@ -4743,6 +4998,12 @@ public final class AetherEngine: ObservableObject {
         if Task.isCancelled {
             abandonStartupContinuation()
             throw CancellationError()
+        }
+        // Refused before the session is touched, the way a misuse should be: the running one stays.
+        if case .custom = source {
+            try Self.validateTimelineOrigin(options, isCustomSource: true)
+        } else {
+            try Self.validateTimelineOrigin(options, isCustomSource: false)
         }
         let attempt = LoadAttempt()
         defer { if let gen = attempt.generation { waitingLoadGenerations.remove(gen) } }
@@ -4828,7 +5089,7 @@ public final class AetherEngine: ObservableObject {
     /// blocking open is aborted and the custom reader closed, while the native host (#15) and an AE#158
     /// handover item are kept for that load and the panel keeps its mode. `state` reads `.idle`; a host
     /// that is leaving playback calls `stop()` to release the rest.
-    private func endCancelledGeneration(_ gen: UInt64) {
+    func endCancelledGeneration(_ gen: UInt64) {
         EngineLog.emit(
             "[AetherEngine] Sodalite#173: load (gen \(gen)) cancelled by its caller; ending it",
             category: .engine)
@@ -4840,11 +5101,10 @@ public final class AetherEngine: ObservableObject {
         pendingInPlaceItemHandover = false
         state = .idle
         startupProgress = nil
-        clock.currentTime = 0
-        clock.bufferedPosition = 0
-        clock.progress = 0
+        resetItemScopedState()   // audit LIF-R202
         loadedURL = nil
         isCustomSource = false
+        customSourceIsSeekable = false
     }
 
     private func loadSession(
@@ -4887,8 +5147,8 @@ public final class AetherEngine: ObservableObject {
             )
             options.nativeRemoteHLS = false
             source = .custom(
-                HLSLiveIngestReader(playlistURL: candidate, httpHeaders: options.httpHeaders,
-                                    diagnosticContext: options.sourceDiagnosticsContext),
+                HLSLiveIngestReader.engineIngest(playlistURL: candidate, httpHeaders: options.httpHeaders,
+                                                 diagnosticContext: options.sourceDiagnosticsContext),
                 formatHint: "mpegts"
             )
         }
@@ -4915,6 +5175,14 @@ public final class AetherEngine: ObservableObject {
         // (audio-only fast path, suppressed hosts); a load() that throws before routing leaves it for stop().
         claimSoftwarePathTakeover()   // AE#629
         stopInternal(resetDisplayCriteria: false, keepNativeHost: preserveNativeHost, keepCurrentItem: handOverInPlace)
+        // AE#1095: a load ends a parked session unless it is one that may adopt it; that load's
+        // native session matches the rest of the key itself.
+        if case .url(let candidate) = source, options.retainsSessionCacheAfterStop, !options.isLive {
+            ParkedSegmentSessionStore.shared.discard(
+                unlessParkedFor: candidate, reason: "a load of another source")
+        } else {
+            ParkedSegmentSessionStore.shared.discard(reason: "a load without the option")
+        }
         sessionCacheStatusToken &+= 1
         diagnostics.sessionCacheStatus = .inactive
         if mediaServicesWereReset { dropAudioPlayerHostAfterMediaServicesReset() }
@@ -4933,6 +5201,9 @@ public final class AetherEngine: ObservableObject {
         let gen = loadGeneration
         attempt.generation = gen
         waitingLoadGenerations.insert(gen)
+        // AE#1117: a press from the load this one replaces belonged to another title. A reroute
+        // re-entering load() is the same start, so the press stays with it.
+        if !startupContinuesAcrossReroute { playRequestedDuringLoad = false }
         // Audit LIF-101: an owed background decision is settled from here, not from a waypoint.
         beginLoadInFlight(gen)
         defer { endLoadInFlight(gen) }
@@ -4959,6 +5230,7 @@ public final class AetherEngine: ObservableObject {
         // this one through a reader that outlived it.
         sessionRequestHeaders = RequestHeaderStore(options.httpHeaders)
         relayCredentialRefusals(of: sessionRequestHeaders)
+        (customReader as? HLSLiveIngestReader)?.adoptSessionHeaderStore(sessionRequestHeaders)
         audioSessionRequestsOwnedByAVFoundation = false
         // #377: register the host's concurrency ceiling for this origin before anything fetches
         // from it. Keyed on the origin rather than the load, so the subtitle side reader and any
@@ -4971,19 +5243,19 @@ public final class AetherEngine: ObservableObject {
                 options.maxConcurrentSourceRequests, for: ingest.budgetOriginURL)
             if options.isLive {
                 ingest.setJoinCushion(LiveEdgePolicy.edgeCushion(options.liveEdgeCushionSeconds))
+                ingest.setJoinsAtPlaylistStart(options.liveJoinsAtPlaylistStart)
             }
         }
+        // AE#1129: after the host limit above, which decides whether this origin takes a second reader.
+        attachmentReadPlan = resolveAttachmentReadPlan(options: options, url: url)
         // #170: the carryover is consumed by THIS load only (registration site below, or never on
         // the branches that return before it); it must not persist into loadedOptions where a later
         // host-initiated reload would resurrect a stale session snapshot.
         loadedOptions.subtitleSessionCarryover = nil
-        isLive = options.isLive
-        isSequentialOrigin = !options.isLive && options.sequentialOrigin
-        // nativeRemoteHLS: DVR window is unbounded (AVPlayer clamps seeks to its real seekable range);
-        // an over-wide published bound only affects range width, not seek landing.
-        liveWindow = options.isLive
-            ? LiveWindow(windowSeconds: options.nativeRemoteHLS ? .greatestFiniteMagnitude : options.dvrWindowSeconds)
-            : nil
+        // #853: same reason. A later load built from loadedOptions (a title switch, the ingest reroute)
+        // plays another stream and decides inverse telecine for itself.
+        loadedOptions.inverseTelecineCarryover = nil
+        adoptSessionLiveness(from: options)
         state = .loading
         // AE#464 round 2: park the position THIS load is rebuilding toward before the clock that held
         // it is cleared below, so a reload raised while this one is still in flight has something
@@ -4996,38 +5268,8 @@ public final class AetherEngine: ObservableObject {
         residentPlaylistRanges = []
         residentRanges = []
         readerStall = .flowing
-        clock.currentTime = 0
-        clock.bufferedPosition = 0
         nativeClockSeconds = 0
-        duration = 0
-        clock.progress = 0
-        audioTracks = []
-        subtitleTracks = []
-        teardownLiveSubtitleRenditions()   // AE#359
-        externalSubtitleRegistry = [:]
-        nextExternalSubtitleOrdinal = 0
-        hostExplicitSubtitleAction = false
-        setSecondarySubtitleIdentity()
-        // #357: any load that is not the reload claiming it (which consumed it before calling here)
-        // is a different session; a parked selection must not follow it.
-        backgroundTeardownSelection = nil
-        // #170: a stale latched rendering request from a superseded session-preserving reload
-        // must not leak into this session; requests for the in-flight reload can only land at
-        // suspension points after this prologue, so they survive.
-        pendingNativeRenderingRequest = nil
-        externalNativeStoreFillTask?.cancel()
-        externalNativeStoreFillTask = nil
-        resetSubtitleOCRState()   // Phase D: new session, new axis
-        remoteHLSSubtitleDiscoveryTask?.cancel()
-        remoteHLSSubtitleDiscoveryTask = nil
-        audibleReadbackTask?.cancel()
-        audibleReadbackTask = nil
-        cancelAudioMenuPicks()   // AE#1049: the watch belongs to the item being replaced
-        cancelNativeLegibleDeselectPin()   // Sodalite#65: the pin belongs to the item being replaced
-        remoteHLSSubtitleProxy?.tearDown()   // #316
-        remoteHLSSubtitleProxy = nil
-        injectedSubtitleRenditionNames = [:]
-        detachRemoteHLSCueClock()   // AE#616
+        resetItemScopedState()   // audit LIF-R202
         stallRecoveryWindowUntil = .distantPast
         stallRecoveryReasserts = 0
         stallReengageTask?.cancel()
@@ -5046,50 +5288,14 @@ public final class AetherEngine: ObservableObject {
         nativeSubtitleTrackTable = []
         nativeSubtitleReapplyOrdinal = nil
         nativeSubtitleMarkerOrdinal = nil
+        resetNativeSubtitleSelectionState()
         nativeSubtitleTracks = []
         nativeSubtitleReaderParams = nil
-        metadata = nil
-        fontAttachments = []
         discTitles = []
         selectedDiscTitle = nil
         discChapters = []
-        containerChapterSource = nil
         softwareClockSessionZero = nil
-        mediaChapters = []
         subtitleCueDiagnosticBudget = .init()
-        // Reset format/dimension state so paths that skip the probe (nativeRemoteHLS) or find no video
-        // don't keep publishing the predecessor's values (e.g. Live TV after an HDR10 film kept reporting .hdr10).
-        videoFormat = .sdr
-        sourceDVBLCompatID = nil
-        sourceDolbyVisionBaseLayerPresentable = false
-        sourceVideoFormat = .sdr
-        sourceDVProfile = nil
-        dolbyVisionConversion = nil
-        sourceCarriesHDR10PlusMetadata = false
-        sourceElType = nil
-        outputRouteFrameRate = nil
-        sourceUpscalePlan = nil
-        sourceUpscaleDisabled = nil
-        sourceSoftwareOnlyForUpscale = false
-        sourceUpscaleFrameRate = nil
-        sourceVideoProcessingPlan = nil
-        sourceVideoProcessingDisabled = nil
-        sourceSoftwareOnlyForVideoProcessing = false
-        sourceVideoProcessingFrameRate = nil
-        sourceDolbyVisionRPUProfile = nil
-        sourceMeasuredFrameRate = nil
-        sessionPanelHDRReadout = nil
-        sessionObservedDisplayCaps = nil
-        sourceVideoFrameRate = nil
-        sourceVideoScan = .unknown
-        sourceVideoBitrate = 0
-        sourceVideoStreamFormat = nil
-        decodedVideoFormat = nil
-        sourceVideoCodecName = nil
-        sourceContainerFormat = nil
-        sourceVideoWidth = 0
-        sourceVideoHeight = 0
-        sourceVideoPixelAspectRatio = 1
 
         // #114: guarantee the AVAudioSession category is declared off-main before any branch
         // below can activate the session: AVKit on the native/remote-HLS paths, activateRendererAudioSession()
@@ -5208,9 +5414,9 @@ public final class AetherEngine: ObservableObject {
             continueStartupAcrossReroute()
             return try await load(
                 source: .custom(
-                    HLSLiveIngestReader(playlistURL: livePlaylistURL,
-                                        httpHeaders: loadedOptions.httpHeaders,
-                                        diagnosticContext: loadedOptions.sourceDiagnosticsContext),
+                    HLSLiveIngestReader.engineIngest(playlistURL: livePlaylistURL,
+                                                     httpHeaders: loadedOptions.httpHeaders,
+                                                     diagnosticContext: loadedOptions.sourceDiagnosticsContext),
                     formatHint: "mpegts"
                 ),
                 startPosition: startPosition,
@@ -5242,18 +5448,10 @@ public final class AetherEngine: ObservableObject {
             // AetherEngine#10: a @MainActor async body without a suspension point blocks the main thread
             // despite the async signature; a detached task's value introduces a real background hop,
             // and BlockingWork keeps that hop off the cooperative pool while the open blocks.
-            try await BlockingWork.detached(priority: .userInitiated) { [probe, source, options, requestHeaders = sessionRequestHeaders] in
+            let probeProfile = playbackOpenProfile(options: options)
+            try await BlockingWork.detached(priority: .userInitiated) { [probe, source, options, probeProfile] in
                 // Caller-bounded find_stream_info budget (#68); nil keeps the .playback default. This probe
                 // demuxer is reused as the session demuxer, so the cap lands on the open that actually pays it.
-                let probeProfile = DemuxerOpenProfile.playback.withProbeBudget(
-                    probesize: options.probesize, maxAnalyzeDuration: options.maxAnalyzeDuration)
-                    .withSequentialOrigin(options.sequentialOrigin,
-                                          declaredDuration: options.declaredDurationSeconds)
-                    .withHeldSourceConnection(options.heldSourceConnection)
-                    .skippingAttachments(options.skipsContainerAttachments)
-                    .withSourceOpenPolicy(options.sourceOpenPolicy)
-                    .withDiagnosticContext(options.sourceDiagnosticsContext)
-                    .withRequestHeaders(requestHeaders)
                 switch source {
                 case .url(let u):
                     // isLive configures the AVIOReader for endless-feed mode; must be set at open time because
@@ -5438,9 +5636,9 @@ public final class AetherEngine: ObservableObject {
             continueStartupAcrossReroute()
             return try await load(
                 source: .custom(
-                    HLSLiveIngestReader(playlistURL: livePlaylistURL,
-                                        httpHeaders: loadedOptions.httpHeaders,
-                                        diagnosticContext: loadedOptions.sourceDiagnosticsContext),
+                    HLSLiveIngestReader.engineIngest(playlistURL: livePlaylistURL,
+                                                     httpHeaders: loadedOptions.httpHeaders,
+                                                     diagnosticContext: loadedOptions.sourceDiagnosticsContext),
                     formatHint: "mpegts"
                 ),
                 startPosition: startPosition,
@@ -5590,7 +5788,14 @@ public final class AetherEngine: ObservableObject {
         ) ?? (probeOpened ? nil : audioSourceStreamIndex)
         let resolvedInitialAudio = selectedAudio ?? probedDefaultAudioIndex
         activeAudioTrackIndex = resolvedInitialAudio >= 0 ? Int(resolvedInitialAudio) : nil
-        let snappedRate = FrameRateSnap.snap(detectedRate ?? 0)
+        // #853: decided here, before the criteria, because inverse telecine changes the rate they ask for.
+        let inverseTelecine = try await decideInverseTelecine(
+            options: options, probe: probe, probeOpened: probeOpened, codecID: detectedCodecID,
+            fieldOrder: detectedFieldOrder, frameRate: detectedRate,
+            codedHeight: probedGeometry?.height ?? 0, startPosition: startPosition, generation: gen)
+        let presentationRate = Self.presentationFrameRate(source: detectedRate, inverseTelecine: inverseTelecine)
+        let snappedRate = FrameRateSnap.snap(presentationRate ?? 0)
+        lastRequestedDisplayRate = snappedRate
         EngineLog.emit("[AetherEngine] load url=\(url.absoluteString) source-format=\(detectedFormat) effective-format=\(effectiveFormat) rate=\(snappedRate.map { String(format: "%.3f", $0) } ?? "n/a")", category: .engine)
 
         // 1.5 Audio-only fast path: no display-criteria handshake, no video dispatch.
@@ -5716,6 +5921,7 @@ public final class AetherEngine: ObservableObject {
                 throw error
             }
             startAtmosConfirmation()
+            startDeferredAttachmentRead()
             return sourceProbe
         }
 
@@ -6121,7 +6327,7 @@ public final class AetherEngine: ObservableObject {
         var useSoftwarePath = VideoRoutingPolicy.requiresSoftwarePath(
             codecID: detectedCodecID,
             fieldOrder: detectedFieldOrder,
-            av1Available: VTCapabilityProbe.av1Available,
+            av1Available: VTCapabilityProbe.av1HardwareUsable,
             spsIndicatesInterlaced: spsIndicatesInterlaced,
             stereo3DType: containerStereoType,
             dvProfile: detectedDVProfileNum,
@@ -6330,7 +6536,7 @@ public final class AetherEngine: ObservableObject {
             routedSoftware: useSoftwarePath, preferred: options.preferredDecodePath)
         // #846: after every other routing decision, because this one only ever adds the software path and
         // the interlace refute probe above can take that path away again.
-        let upscaleDecision = !options.upscalesLowResolutionVideo
+        let upscaleDecision = !options.upscalesLowResolutionVideo && !options.upscalesFullHDVideo
             ? UpscaleRouteDecision.notTaken(.preferenceOff)
             : upscaleRouteDecision(
                 options: options,
@@ -6339,7 +6545,8 @@ public final class AetherEngine: ObservableObject {
                 wirelessAirPlayRoute: wirelessAirPlayRoute,
                 demuxedAudioLive: SessionOptionCorrection.isDemuxedAudioLive(
                     isLive: options.isLive,
-                    hasCompanionAudioReader: (customReader as? LiveIngestSourceInfo)?.companionAudioReader != nil))
+                    hasCompanionAudioReader: (customReader as? LiveIngestSourceInfo)?.companionAudioReader != nil),
+                outputFrameRate: inverseTelecine ? presentationRate : nil)
         if let line = upscaleDecision.logLine {
             EngineLog.emit(line, category: .engine)
         }
@@ -6447,12 +6654,15 @@ public final class AetherEngine: ObservableObject {
                     dvrWindowSeconds: options.dvrWindowSeconds,
                     preopenedDemuxer: probeOpened ? probe : nil,
                     requiresDeinterlaceWarmup: requiresDeinterlaceWarmup,
+                    inverseTelecine: inverseTelecine,
                     autostarts: Self.loadPerformsAutostart(options),
                     generation: gen,
-                    elType: elType
+                    elType: elType,
+                    audioOutputWaitsForPlayGate: true
                 )
                 playbackBackend = .software
                 lastRequiresDeinterlaceWarmup = requiresDeinterlaceWarmup
+                lastInverseTelecine = inverseTelecine
                 // AE#550: the one thing a viewer on a receiver needs said out loud. This backend's
                 // picture cannot leave the device, so a wireless route carries the sound alone, and
                 // the report that opened this was someone hearing a film they could not see.
@@ -6482,6 +6692,7 @@ public final class AetherEngine: ObservableObject {
                 // so without this the host starts playing into a dark panel. There is no AVPlayerItem here
                 // for AVKit to read criteria from, so a host that leaves the write to AVKit expects no
                 // inbound write.
+                let playGateEntry = DispatchTime.now()
                 await awaitingDisplaySwitch(generation: gen) {
                     await displayCriteria.waitForSwitch(
                         startGrace: Self.playGateGrace(
@@ -6496,6 +6707,14 @@ public final class AetherEngine: ObservableObject {
                         isCurrent: { self.loadGeneration == gen })
                 }
                 try checkLoadCurrent(gen)
+                // AE#1099: the audio output starts here, after the panel's switch, for a playing and a
+                // paused mount alike, so a later play() finds an active session.
+                await startSoftwareAudioOutputAfterPlayGate(
+                    audioSourceStreamIndex: selectedAudio,
+                    gateHeldMs: Int((DispatchTime.now().uptimeNanoseconds
+                                     - playGateEntry.uptimeNanoseconds) / 1_000_000))
+                try checkLoadCurrent(gen)
+                followAtmosOutput()
                 // #124: a paused mount skips autostart; loadSoftware's host.$isReady settles .paused.
                 if Self.loadPerformsAutostart(options) {
                     softwareHost?.play()
@@ -6508,11 +6727,54 @@ public final class AetherEngine: ObservableObject {
                 startMemoryProbe()
                 startLiveTelemetrySampler()
                 armDisplayModeDiagnostic(gen: gen, backend: "software",
-                                         contentRate: detectedRate, requestedRate: snappedRate)
+                                         contentRate: presentationRate, requestedRate: snappedRate)
                 armPlaybackPanelProbe(gen: gen, effectiveFormat: effectiveFormat,
                                       panelPresentedHDRAtLoad: panelHDRAfterHandshake,
                                       sessionIsPlaying: Self.loadPerformsAutostart(options))
             } else {
+                // Sodalite#245: the forced Profile 5 route is fixed inside loadNative, before the producer
+                // could see the source's HDR10+, so a load that may yield it asks the head of the stream.
+                // Same contract as the interlace sample: VOD + seekable, and a rewind that stalls leaves
+                // the answer at "no", which is today's route.
+                var forcedDVYieldsToHDR10Plus = false
+                if probeOpened, probe.videoStreamIndex >= 0,
+                   ForcedDolbyVisionHDR10Plus.scansHead(
+                       forceDolbyVisionOnNonDVDisplay: options.forceDolbyVisionOnNonDVDisplay,
+                       preferHDR10Plus: options.preferHDR10PlusOverForcedDolbyVision,
+                       displayTakesDolbyVision: sessionDisplayCaps.supportsDolbyVision,
+                       dolbyVisionHandling: options.dolbyVisionHandling,
+                       codecID: detectedCodecID,
+                       dvProfile: detectedDVProfileNum,
+                       dvBLCompatID: detectedDVBLCompatIDNum,
+                       isLive: options.isLive,
+                       isSourceSeekable: probe.isSourceSeekable) {
+                    let videoIdx = probe.videoStreamIndex
+                    let found = await BlockingWork.detached(priority: .userInitiated) { [probe] in
+                        let found = ForcedDolbyVisionHDR10Plus.headCarriesHDR10Plus(
+                            demuxer: probe, streamIndex: videoIdx)
+                        guard probe.seekBounded(to: 0, timeout: Self.probeRewindSeekTimeout) else {
+                            EngineLog.emit(
+                                "[AetherEngine] Sodalite#245 HDR10+ head scan could not rewind the source "
+                                + "within \(Int(Self.probeRewindSeekTimeout)) s; keeping the forced route",
+                                category: .engine)
+                            return false
+                        }
+                        return found
+                    }.value
+                    if loadGeneration != gen {
+                        probe.markClosed()
+                        BlockingWork.detached { [probe] in probe.close() }
+                        try checkLoadCurrent(gen)
+                    }
+                    EngineLog.emit(
+                        "[AetherEngine] Sodalite#245 HDR10+ head scan: "
+                        + (found ? "found, the forced Dolby Vision route yields" : "none, forced route stands"),
+                        category: .engine)
+                    if found { sourceCarriesHDR10PlusMetadata = true }
+                    forcedDVYieldsToHDR10Plus = ForcedDolbyVisionHDR10Plus.yieldsToHDR10Plus(
+                        preferHDR10Plus: options.preferHDR10PlusOverForcedDolbyVision,
+                        sourceCarriesHDR10Plus: found)
+                }
                 // Native path: pass the probe Demuxer to loadNative so HLSVideoEngine.start() skips
                 // avformat_open_input + find_stream_info (~1-3 s saved on slow CDN). The cue prewarm
                 // seek inside start() invalidates any stale read position. Pass nil if probe failed.
@@ -6523,6 +6785,7 @@ public final class AetherEngine: ObservableObject {
                     audioSourceStreamIndex: selectedAudio,
                     keepDvh1TagWithoutDV: options.keepDvh1TagWithoutDV,
                     forceDolbyVisionOnNonDVDisplay: options.forceDolbyVisionOnNonDVDisplay,
+                    forcedDolbyVisionYieldsToHDR10Plus: forcedDVYieldsToHDR10Plus,
                     dolbyVisionHandling: options.dolbyVisionHandling,
                     dolbyVisionRPUProfile: detectedDVRPUProfile,
                     measuredFrameRate: measuredFrameRate,
@@ -6555,6 +6818,7 @@ public final class AetherEngine: ObservableObject {
                 playbackBackend = .native
                 // Preserve source evidence for a later native-to-software recovery.
                 lastRequiresDeinterlaceWarmup = requiresDeinterlaceWarmup
+                lastInverseTelecine = false
                 activeVideoDecoder = Self.videoDecoderLabel(
                     codecID: detectedCodecID, isSoftware: false
                 )
@@ -6575,6 +6839,7 @@ public final class AetherEngine: ObservableObject {
                 // #274: the 1000ms Stage 1 budget is the DV-cold-start bet on a sole-writer host's inbound
                 // write. Sessions no dynamic-range switch can reach (engine-writer, or SDR content) take the
                 // 200ms budget instead of paying it on every load.
+                let playGateEntry = DispatchTime.now()
                 await awaitingDisplaySwitch(generation: gen) {
                     await displayCriteria.waitForSwitch(
                         startGrace: Self.playGateGrace(
@@ -6590,6 +6855,10 @@ public final class AetherEngine: ObservableObject {
                         settleCap: options.isLive ? .standard : .awaitObservedEnd,
                         isCurrent: { self.loadGeneration == gen })
                 }
+                try checkLoadCurrent(gen)
+                // AE#1110: a host on the bare player layer has no AVKit view to activate at play().
+                await activateNativeAudioSession(
+                    "after the play gate, held \(Int((DispatchTime.now().uptimeNanoseconds - playGateEntry.uptimeNanoseconds) / 1_000_000))ms")
                 try checkLoadCurrent(gen)
                 // automaticallyWaitsToMinimizeStalling=true (default) handles play-before-ready.
                 // #35: on a real SDR->HDR switch while serving a VOD master, drive the bounded
@@ -6619,7 +6888,7 @@ public final class AetherEngine: ObservableObject {
                 startMemoryProbe()
                 startLiveTelemetrySampler()
                 armDisplayModeDiagnostic(gen: gen, backend: "native",
-                                         contentRate: detectedRate, requestedRate: snappedRate)
+                                         contentRate: presentationRate, requestedRate: snappedRate)
                 armPlaybackPanelProbe(gen: gen, effectiveFormat: effectiveFormat,
                                       panelPresentedHDRAtLoad: panelHDRAfterHandshake,
                                       sessionIsPlaying: Self.loadPerformsAutostart(options))
@@ -6673,6 +6942,8 @@ public final class AetherEngine: ObservableObject {
         applyPreferredSubtitleSelection(startAnchor: startPosition, sourceDuration: sourceProbe?.durationSeconds)
         // #214 follow-up: opt-in JOC confirmation runs behind the session, never in front of the first frame.
         startAtmosConfirmation()
+        // AE#1129: the Matroska attachments the open passed over, fetched once the first frame is up.
+        startDeferredAttachmentRead()
         return sourceProbe
     }
 
@@ -6690,6 +6961,15 @@ public final class AetherEngine: ObservableObject {
     public func play() {
         recordTransportDuringRebuild(playing: true)
         if deferPlayForInterruption() { return }
+        if Self.playWaitsForLoad(state: state, loadInFlight: loadInFlight,
+                                 sessionPreservingReload: sessionPreservingReloadInFlight) {
+            if !playRequestedDuringLoad {
+                playRequestedDuringLoad = true
+                EngineLog.emit("[AetherEngine] play() during the load (state=\(state)): held until the load returns (AE#1117)",
+                               category: .engine)
+            }
+            return
+        }
         // AetherEngine#164: a VOD parked at its final frame (scrubbed to the end, or paused there)
         // cannot advance; AVPlayer.play() would no-op and leave the button frozen. Rewind to the start
         // first, then resume. `.ended` is excluded (see shouldRewindBeforePlay): it stays terminal so a
@@ -6722,31 +7002,18 @@ public final class AetherEngine: ObservableObject {
         recordTransportDuringRebuild(playing: false)
         resumeAfterInterruption = false
         playDeferredByInterruption = false
+        playRequestedDuringLoad = false
         userPauseCount &+= 1
         activeTransportHost?.pause()
         isBuffering = false
+        // Paused while backgrounded: the background funnel decides (audit LIF-R201). From `.playing`
+        // the `state` didSet asks it; from any other state (a load or seek in flight, an AVPlayer that
+        // already paused itself) this does, so a pause during a load is owed to the load's exit (LIF-201).
         if state == .playing {
             state = .paused
+        } else {
+            requestBackgroundDecision(.paused)
         }
-        #if os(iOS)
-        // Paused while backgrounded with no PiP: the app will idle-suspend, so release the video pipeline
-        // (wedge-safe, mirrors the unconditional background teardown). Audio backends are already spared.
-        // #127: same grace window as the didEnterBackground path, so pause-after-background quick switches
-        // also skip the rebuild.
-        if isBackgrounded && !retainsVideoPipelineWhenBackgrounded && !pictureInPictureActive && !audioAVPlayerActive && audioHost == nil && softwareHost == nil {
-            switch Self.backgroundStep(
-                action: .teardownVideo,
-                state: state,
-                supportsGraceWindow: true,
-                graceSeconds: backgroundTeardownGraceSeconds
-            ) {
-            case .deferTeardown(let seconds):
-                scheduleBackgroundGraceTeardown(afterSeconds: seconds)
-            default:
-                Task { @MainActor in await self.teardownVideoForBackground() }
-            }
-        }
-        #endif
     }
 
     public func togglePlayPause() {
@@ -6763,6 +7030,13 @@ public final class AetherEngine: ObservableObject {
             isPlaying = nativeHost.isEffectivelyPlaying
         } else {
             isPlaying = (state == .playing)
+        }
+        // AE#1117: a second press during the load takes back the play the first one left waiting.
+        if playRequestedDuringLoad,
+           Self.playWaitsForLoad(state: state, loadInFlight: loadInFlight,
+                                 sessionPreservingReload: sessionPreservingReloadInFlight) {
+            pause()
+            return
         }
         if isPlaying { pause() } else { play() }
     }
@@ -6815,7 +7089,8 @@ public final class AetherEngine: ObservableObject {
                 expectedGeneration: loadGeneration,
                 discTitleIDOverride: selection.discTitleID,
                 resumePlaying: loadedOptions.autoplay,
-                restoredDeinterlaceWarmupDecision: selection.requiresDeinterlaceWarmup
+                restoredDeinterlaceWarmupDecision: selection.requiresDeinterlaceWarmup,
+                restoredInverseTelecine: selection.inverseTelecine
             )
             // AE#460 follow-up: a rebuild that died leaves the session in `.error`, and this branch
             // used to return as if it had come back, so `reloadAtCurrentPosition(applying:)`
@@ -6845,6 +7120,9 @@ public final class AetherEngine: ObservableObject {
         // session state is seeded into the load and the selection restored after it.
         let audioToRestore = selection.audioTrackIndex
         let carryover = selection.subtitles
+        // AE#1141: the pick reads preparing across the reload's own stop, not idle.
+        let previousSelectionCarry = beginNativeSubtitleSelectionCarry(carryover.nativeReapplyOrdinal)
+        defer { endNativeSubtitleSelectionCarry(restoring: previousSelectionCarry) }
         let wasPreservingSession = sessionPreservingReloadInFlight
         sessionPreservingReloadInFlight = true
         // #227: the reconcile has to run on every exit, including a thrown/superseded load, or an edge held
@@ -6866,7 +7144,11 @@ public final class AetherEngine: ObservableObject {
         var options = loadedOptions
         options.isLiveRejoin = options.isLive
         options.subtitleSessionCarryover = carryover
-        try await load(url: url, startPosition: resume, options: options,
+        // #853: the rebuilt session keeps the inverse telecine decision (and with it the display rate)
+        // instead of sampling again.
+        options.inverseTelecineCarryover = selection.inverseTelecine
+        try await load(url: urlForLiveReopen(of: url, site: "reload at current position"),
+                       startPosition: resume, options: options,
                        audioSourceStreamIndex: audioToRestore.map { Int32($0) }, discTitleID: titleID)
         // AE#711 follow-up: `load` autostarts from the flag it was handed; a play/pause that arrived
         // while it ran is the newer word.
@@ -6906,6 +7188,44 @@ public final class AetherEngine: ObservableObject {
     /// producer's frontier. The cache keeps everything from the consumer's target up to the highest stored
     /// segment, so every fetch from there on is served or produced next, never a restart (which the origin
     /// cannot honour). An earlier, detached span would run into a segment that no longer exists.
+    /// AE#1117: the item-clock target of a VOD seek. The item axis starts at 0, so a target below it
+    /// means the first frame.
+    /// A timeline origin is carried by the relay's playlists, so it needs a URL on the remote HLS route.
+    nonisolated static func validateTimelineOrigin(_ options: LoadOptions, isCustomSource: Bool) throws {
+        guard options.effectiveTimelineOrigin != nil else { return }
+        // A live window slides, so the gap entries would take numbers that real segments held a
+        // refresh earlier.
+        if isCustomSource || !options.nativeRemoteHLS || options.isLive {
+            throw AetherEngineError.timelineOriginNeedsRemoteHLS
+        }
+    }
+
+    /// The target a seek reports instead of performing, or nil when it plays. A hair below the origin
+    /// still plays: a scrub that lands at 31.249 s on a stream starting at 31.25 s is the start.
+    nonisolated static func timelineGapTarget(seekTo target: Double, origin: Double?) -> Double? {
+        guard let origin, target < origin - 0.05 else { return nil }
+        return target
+    }
+
+    /// Where a bypass load with a timeline origin mounts: never before the origin, and never without a
+    /// start, since AVPlayer would otherwise begin in the gap.
+    /// Where a seek that is not a gap seek lands under a timeline origin: a target just before the
+    /// origin (inside the tolerance) lands on it rather than in the gap's last entry, and a growing
+    /// stream (duration 0) has no end to clamp to.
+    nonisolated static func timelineSeekLanding(_ target: Double, origin: Double, duration: Double) -> Double {
+        let start = max(target, origin)
+        return duration > 0 ? min(start, duration) : start
+    }
+
+    nonisolated static func timelineMountStart(_ startPosition: Double?, origin: Double?) -> Double? {
+        guard let origin else { return startPosition }
+        return max(startPosition ?? 0, origin)
+    }
+
+    nonisolated static func vodItemSeekTarget(sourceSeconds: Double, playlistShift: Double) -> Double {
+        max(0, sourceSeconds - playlistShift)
+    }
+
     nonisolated static func sequentialSeekStaysResident(
         target: Double,
         sequentialOrigin: Bool,
@@ -6917,13 +7237,18 @@ public final class AetherEngine: ObservableObject {
         return frontier.contains(target)
     }
 
-    func seek(to seconds: Double, origin: SeekOrigin, exact: Bool = false) async {
+    func seek(to seconds: Double, origin: SeekOrigin, exact: Bool = false, departure: Double? = nil) async {
+        // AE#1088: read before anything below moves the clock. The engine's own rejoin has no departure
+        // a host could act on.
+        let asked = departure ?? currentTime
+        let departure: Double? = origin == .liveRejoin || !asked.isFinite ? nil : asked
+        let eventOrigin = origin.eventOrigin
         // Guard: a host scrub racing stop() must not flip an idle/error engine to .seeking -> .playing.
         // .ended is terminal too: after end-of-media the host reloads to replay, it does not scrub a parked session.
         switch state {
         case .idle, .ended, .error:
             EngineLog.emit("[AetherEngine] seek(to:\(seconds)) ignored: no active session (state=\(state))", category: .engine)
-            emitSeekRejected(.noActiveSession, target: seconds)
+            emitSeekRejected(.noActiveSession, target: seconds, origin: eventOrigin, departure: departure)
             return
         case .loading:
             // #178: don't drop a seek raced against load(). No hosts exist yet (forwarding would
@@ -6931,13 +7256,26 @@ public final class AetherEngine: ObservableObject {
             // in the #127 slot and resolve it on the transition out of .loading (state didSet):
             // replay into a playable state, discard into a terminal one. Clamp/live guards re-run
             // at replay when the session is actually known; duration may still be unprobed here.
-            pendingPreReadySeek = PendingPreReadySeek(seconds: seconds, origin: origin, exact: exact)
+            pendingPreReadySeek = PendingPreReadySeek(seconds: seconds, origin: origin, exact: exact,
+                                                      departure: departure)
             clock.currentTime = duration > 0 ? max(0, min(seconds, duration)) : max(0, seconds)
             EngineLog.emit("[AetherEngine] seek(to:\(String(format: "%.2f", seconds))) stashed during load; will replay when the session settles (#178)", category: .engine)
-            beginDeferredSeek(target: clock.currentTime)
+            beginDeferredSeek(target: clock.currentTime, departure: departure)
             return
         default:
             break
+        }
+        if let gap = Self.timelineGapTarget(seekTo: seconds, origin: loadedOptions.effectiveTimelineOrigin) {
+            EngineLog.emit("[AetherEngine] seek(to:\(String(format: "%.2f", gap))) is before the timeline origin; reported, not performed", category: .engine)
+            // A seek stashed during load gives back its optimistic clock, as the forward-only refusal does.
+            let wasDeferred = deferredSeekInFlight
+            endDeferredSeek(.superseded)
+            if wasDeferred, let host = nativeHost {
+                clock.currentTime = displaySeconds(forPlaylistSeconds: host.currentTime)
+            }
+            emitSeekRejected(.beforeTimelineOrigin, target: seconds, origin: eventOrigin, departure: departure)
+            timelineGapSeek.send(gap)
+            return
         }
         // Live-only (no DVR): no rewind range; AVPlayer would stall or land on an unmaterialised segment.
         // Hosts should hide the scrubber when seekableLiveRange == nil; this guard is defence-in-depth.
@@ -6949,12 +7287,12 @@ public final class AetherEngine: ObservableObject {
         if isLive {
             guard let w = liveWindow else {
                 EngineLog.emit("[AetherEngine] seek(to:\(seconds)) ignored: live, DVR disabled", category: .engine)
-                emitSeekRejected(.liveWithoutDVR, target: seconds)
+                emitSeekRejected(.liveWithoutDVR, target: seconds, origin: eventOrigin, departure: departure)
                 return
             }
             if Self.liveSeekRefusedWithoutDVR(origin: origin, windowSeconds: w.windowSeconds) {
                 EngineLog.emit("[AetherEngine] seek(to:\(seconds)) ignored: live, DVR disabled", category: .engine)
-                emitSeekRejected(.liveWithoutDVR, target: seconds)
+                emitSeekRejected(.liveWithoutDVR, target: seconds, origin: eventOrigin, departure: departure)
                 return
             }
         }
@@ -6973,7 +7311,7 @@ public final class AetherEngine: ObservableObject {
                 clock.currentTime = nativeHost.map { displaySeconds(forPlaylistSeconds: $0.currentTime) }
                     ?? PresentationAxis.display(sourcePTS: clock.sourceTime, origin: sourcePresentationOrigin)
             }
-            emitSeekRejected(.sourceNotSeekable, target: seconds)
+            emitSeekRejected(.sourceNotSeekable, target: seconds, origin: eventOrigin, departure: departure)
             return
         }
         // #127: pre-ready native item (background-teardown reload, cold start): forwarding the seek now
@@ -6984,10 +7322,11 @@ public final class AetherEngine: ObservableObject {
             isLive: isLive,
             nativeHostReady: nativeHost?.isReady ?? true
         ) {
-            pendingPreReadySeek = PendingPreReadySeek(seconds: seconds, origin: origin, exact: exact)
+            pendingPreReadySeek = PendingPreReadySeek(seconds: seconds, origin: origin, exact: exact,
+                                                      departure: departure)
             clock.currentTime = max(0, min(seconds, duration))
             EngineLog.emit("[AetherEngine] seek(to:\(String(format: "%.2f", seconds))) deferred until item ready (#127)", category: .engine)
-            beginDeferredSeek(target: clock.currentTime)
+            beginDeferredSeek(target: clock.currentTime, departure: departure)
             return
         }
         // VOD: clamp to [0, duration] in source PTS. Live/DVR: clamp to the window's
@@ -7011,7 +7350,9 @@ public final class AetherEngine: ObservableObject {
             : nil
         var target: Double = isLive
             ? (liveLanding?.sessionTarget ?? seconds)
-            : max(0, min(seconds, duration))
+            : loadedOptions.effectiveTimelineOrigin.map {
+                Self.timelineSeekLanding(seconds, origin: $0, duration: duration)
+            } ?? max(0, min(seconds, duration))
         if isLive, softwareHost != nil, nativeHost == nil, let window = liveWindow {
             let landing = Self.softwareLiveLanding(
                 requested: target, window: window,
@@ -7063,7 +7404,7 @@ public final class AetherEngine: ObservableObject {
         // Whatever was in flight lost; its ticket closes here rather than at the generation guards, which
         // are spread over every exit of the deadline loop.
         closeSeekTicket(&programmaticSeekTicket, with: .superseded)
-        programmaticSeekTicket = beginSeekTicket(origin: .programmatic, target: target)
+        programmaticSeekTicket = beginSeekTicket(origin: eventOrigin, target: target, departure: departure)
         setProgrammaticSeek(inFlight: true, target: target)
         // Capture loadGeneration so the live finalize can detect a concurrent stop()/load()/zap
         // (which bumps loadGeneration in stopInternal but leaves seekGeneration untouched), matching
@@ -7134,7 +7475,13 @@ public final class AetherEngine: ObservableObject {
         // STC base so `target` (0-based, matching duration) lands on the source-PTS shift the producer subtracts,
         // i.e. clockTarget == the 0-based playlist time (AE#105). Origin 0 off disc, so this stays
         // `target - playlistShiftSeconds` for normal VOD; SW/audio hosts run on source time (shift 0), no-op.
-        var clockTarget = PresentationAxis.source(displayTime: target, origin: sourcePresentationOrigin) - playlistShiftSeconds
+        // AE#1117: clamped like the live branch. A source whose first keyframe comes after its first
+        // timestamp puts display 0 below the item axis (-2.104 s on the reported IPTV catch-up), and no
+        // item time down there exists; the AE#412 repair read that as a landing without a keyframe and
+        // re-cut seg0, which a sequential origin answers by failing the session.
+        var clockTarget = Self.vodItemSeekTarget(
+            sourceSeconds: PresentationAxis.source(displayTime: target, origin: sourcePresentationOrigin),
+            playlistShift: playlistShiftSeconds)
         // AE#418 round 2: AVPlayer throws a sub-second axis offset away at a seek and snaps back to
         // the playlist; a larger one it carries through unchanged (measured with `play
         // --picture-probe`: -0.500 and -0.875 read `axisErr=0.000` after a seek, -1.000 through
@@ -7730,24 +8077,14 @@ public final class AetherEngine: ObservableObject {
         nextLoadRequestsInPlaceItemHandover = true
     }
 
-    public func stop(resetDisplayCriteria: Bool = true, finalTeardown: Bool? = nil) {
-        cancelPendingAudioSelection()
-        releaseHeldPicture(reason: "stop")
-        nextLoadRequestsInPlaceItemHandover = false
-        stopInternal(resetDisplayCriteria: resetDisplayCriteria,
-                     finalTeardown: finalTeardown ?? resetDisplayCriteria,
-                     cacheCleanupReason: .sessionStopped)
-        state = .idle
-        // #361: the sequence ends here without ever reaching its last checkpoint, which is the whole
-        // point: nothing about a stop should read as a finished startup. Cleared in stop() and not in
-        // stopInternal, because every load() runs stopInternal and a reroute's teardown must leave the
-        // startup it is still serving alone.
-        startupProgress = nil
+    /// Audit LIF-R202: what belongs to the item and leaves with it, shared by `stop()`, every
+    /// `load()`'s prologue and a load its caller cancelled (Sodalite#173). Each site adds only its own
+    /// extras, so a new per-item field is added once. Without this the cancelled-load path had drifted:
+    /// an engine idled by a cancelled load kept publishing that item's tracks, duration and format.
+    func resetItemScopedState() {
         clock.currentTime = 0
         clock.bufferedPosition = 0
         clock.progress = 0
-        // Clear session state; without this, metadata/track lists/format/pendingExternalMetadata from the
-        // previous session survive until the next load and bleed into unrelated sessions.
         duration = 0
         metadata = nil
         audioTracks = []
@@ -7757,33 +8094,41 @@ public final class AetherEngine: ObservableObject {
         nextExternalSubtitleOrdinal = 0
         hostExplicitSubtitleAction = false
         setSecondarySubtitleIdentity()
-        backgroundTeardownSelection = nil     // #357: leaving playback is not a reload
-        pendingNativeRenderingRequest = nil   // #170: the session the latched request targeted is gone
-        externalNativeStoreFillTask?.cancel()
-        externalNativeStoreFillTask = nil
+        // #357: a reload claims the parked selection before its load runs this; anything else is a
+        // different session, or leaving playback.
+        backgroundTeardownSelection = nil
+        // #170: the session a latched rendering request targeted is gone. Requests for a reload in
+        // flight land at suspension points after the load's prologue, so they survive.
+        pendingNativeRenderingRequest = nil
+        externalNativeStoreFillQueue.cancel()
         resetSubtitleOCRState()   // Phase D: new session, new axis
+        resetBitmapTextRecognition()   // AE#1114
         remoteHLSSubtitleDiscoveryTask?.cancel()
         remoteHLSSubtitleDiscoveryTask = nil
         audibleReadbackTask?.cancel()
         audibleReadbackTask = nil
         cancelAudioMenuPicks()   // AE#1049: the watch belongs to the item being replaced
-        cancelNativeLegibleDeselectPin()   // Sodalite#65: the pin belongs to the item being torn down
+        cancelNativeLegibleDeselectPin()   // Sodalite#65: the pin belongs to the item being replaced
         // #316: the proxy serves exactly one session's master; a standing socket outliving it would keep a
         // port and a decode task alive for a source nobody plays any more.
         remoteHLSSubtitleProxy?.tearDown()
         remoteHLSSubtitleProxy = nil
         injectedSubtitleRenditionNames = [:]
         detachRemoteHLSCueClock()   // AE#616
+        detachTimelineGapObserver()
         // Font attachments are session-scoped but must survive stopInternal (audio-track-switch skips the probe;
         // clearing in stopInternal would leave the session with an empty font list after any audio switch).
+        // The side read that fills them (AE#1129) belongs to the item for the same reason.
+        cancelDeferredAttachmentRead()
         fontAttachments = []
         // Container chapters belong to the source URL, not to the pipeline: the internal reopens of the same
         // source (audio switch, iOS background return, #127 expiry) run through stopInternal without
-        // re-probing, so stopInternal leaves them alone. This is the end of the session, so they go here,
-        // and the next load probes the new source. Disc chapters are cleared by stopInternal: a title
+        // re-probing, so stopInternal leaves them alone. Disc chapters are cleared by stopInternal: a title
         // switch really does change them, and the reload path recaptures them from the reopened demuxer.
         containerChapterSource = nil
         mediaChapters = []
+        // Format and dimension state, so a path that skips the probe (nativeRemoteHLS) or finds no video
+        // does not keep publishing the predecessor's (Live TV after an HDR10 film kept reporting .hdr10).
         videoFormat = .sdr
         sourceDVBLCompatID = nil
         sourceDolbyVisionBaseLayerPresentable = false
@@ -7815,6 +8160,24 @@ public final class AetherEngine: ObservableObject {
         sourceVideoWidth = 0
         sourceVideoHeight = 0
         sourceVideoPixelAspectRatio = 1
+    }
+
+    public func stop(resetDisplayCriteria: Bool = true, finalTeardown: Bool? = nil) {
+        cancelPendingAudioSelection()
+        releaseHeldPicture(reason: "stop")
+        releaseOutgoingPicture(reason: "stop")
+        nextLoadRequestsInPlaceItemHandover = false
+        playRequestedDuringLoad = false
+        stopInternal(resetDisplayCriteria: resetDisplayCriteria,
+                     finalTeardown: finalTeardown ?? resetDisplayCriteria,
+                     cacheCleanupReason: .sessionStopped)
+        state = .idle
+        // #361: the sequence ends here without ever reaching its last checkpoint, which is the whole
+        // point: nothing about a stop should read as a finished startup. Cleared in stop() and not in
+        // stopInternal, because every load() runs stopInternal and a reroute's teardown must leave the
+        // startup it is still serving alone.
+        startupProgress = nil
+        resetItemScopedState()
         pendingExternalMetadata = []
         // Same lifetime as pendingExternalMetadata: session identity the host staged, cleared when the
         // host leaves playback so the next session cannot inherit the previous title's system card.
@@ -7861,8 +8224,10 @@ public final class AetherEngine: ObservableObject {
         // AE#998: read the observed object, never the decoded change value. Decoding it casts
         // through the Swift runtime, and that cast measured 0.4 to 0.6 s on main inside the
         // `replaceCurrentItem` of a stop after a long watch (a conformance-cache miss).
+        // Audit LIF-207: a nil item is published too. Returning on it kept the detached item published
+        // and retained after every `replaceCurrentItem(with: nil)` until the next item attached.
         currentItemObservation = player.observe(\.currentItem, options: []) { [weak self] player, _ in
-            guard let item = player.currentItem else { return }
+            let item = player.currentItem
             Task { @MainActor in self?.currentAVPlayerItem = item }
         }
     }
@@ -8345,6 +8710,13 @@ public final class AetherEngine: ObservableObject {
         airPlayPlaybackURL(base: url, playlist: .master) ?? url
     }
 
+    /// AE#1143: the readiness gate's reloads go onto the LAN IP only for a receiver, the way the first
+    /// mount does. They were rewritten on every gate run, so a gate after a local panel switch reloaded
+    /// the master over the LAN address with no AirPlay route anywhere.
+    func gateItemURL(_ url: URL) -> URL {
+        airPlayActive || airPlayServedMasterToReceiver ? airPlayHostSwapped(url) : url
+    }
+
     /// AirPlay loopback URL (#86): rewrite the loopback playback URL to the device's LAN IP so the receiver
     /// reaches the engine-processed stream. nil if no LAN IP (caller keeps the original 127.0.0.1 URL).
     ///
@@ -8517,6 +8889,22 @@ public final class AetherEngine: ObservableObject {
     /// answers by starting the item over. Runs on the main actor.
     public var nowPlayingCommandInterceptor: (@MainActor (NowPlayingRemoteCommand) -> Bool)?
 
+    /// The URL to open when the engine opens a live URL source again inside the same session
+    /// (AE#1100). Handed the URL the session loaded; return a fresh one, or nil to reopen that URL.
+    ///
+    /// For an origin whose live URL is one-shot: an HDHomeRun tuner opened twice with the same
+    /// `SessionID` replays that session from its start instead of joining at live, so every reopen
+    /// put the viewer minutes behind. A host there returns the URL with a new `SessionID`.
+    ///
+    /// Asked before each reopen: an audio-track switch that rebuilds the session, a rebuild at the
+    /// current position (`reloadAtCurrentPosition()`, the return from the background), and each
+    /// attempt of the native route's own reconnect after the source dropped. That last one runs off
+    /// the main actor, so the closure must be quick and must not block. Not asked for a custom
+    /// source, for VOD, or for the switch the software route serves from its ring without reopening
+    /// anything (see `selectAudioTrack(index:)`). Set it before `load`; the native reconnect keeps the
+    /// value the session loaded with.
+    public var liveReopenURL: (@Sendable (_ loadedURL: URL) -> URL?)?
+
     /// Takes the shared Now-Playing surface for this engine when several engines in the process publish
     /// there (one per player window on macOS). An engine claims it on its own when it starts playing; call
     /// this when the user brings its player to the front. No effect on a route published through an
@@ -8638,6 +9026,12 @@ public final class AetherEngine: ObservableObject {
     ///
     /// Not available on a sequential origin either (AE#958): the rebuild could only reopen it at byte 0,
     /// which restarted the programme on the native route and failed the software route's reposition.
+    ///
+    /// A live session on the software route with a ring (`dvrWindowSeconds`, or the live edge cushion)
+    /// switches in place instead (AE#1100): the ring holds every audio track of the source, so the
+    /// switch keeps the position, the rewind window and the source connection, and works on a
+    /// forward-only custom source too. Every other live session rebuilds, which opens the source again
+    /// (see `liveReopenURL`).
     public func selectAudioTrack(index: Int) {
         if videoRoute == .remoteBypass {
             EngineLog.emit(
@@ -8647,9 +9041,12 @@ public final class AetherEngine: ObservableObject {
             )
             return
         }
+        // AE#1100: a switch the software host serves from its own ring never reads the source again,
+        // so the two refusals below, both about reopening it, do not apply.
+        let switchesInPlace = softwareHost?.canSwitchLiveAudioInPlace(to: Int32(index)) ?? false
         // Forward-only custom sources (incl. live HLS-ingest) can't rewind; rebuilding would re-consume a
         // drained FIFO and stall silently. Logged so a picker that does nothing is explainable.
-        if isCustomSource && !customSourceIsSeekable {
+        if !switchesInPlace, isCustomSource && !customSourceIsSeekable {
             EngineLog.emit(
                 "[AetherEngine] selectAudioTrack(\(index)) ignored: forward-only custom "
                 + "source cannot rebuild its pipeline (live ingest / demuxed-audio "
@@ -8702,6 +9099,24 @@ public final class AetherEngine: ObservableObject {
                 let selected = self.pendingAudioSelection ?? selected
                 self.pendingAudioSelection = nil
                 if self.activeAudioTrackIndex == selected { continue }
+                if let host = self.softwareHost, host.canSwitchLiveAudioInPlace(to: Int32(selected)) {
+                    let outcome = await host.switchLiveAudioInPlace(to: Int32(selected))
+                    guard !Task.isCancelled, self.audioSelectionEpoch == epoch, self.softwareHost === host else { return }
+                    switch outcome {
+                    case .switched:
+                        self.noteLiveAudioSwitchedInPlace(host: host)
+                        continue
+                    case .superseded:
+                        return
+                    case .unavailable(let reason):
+                        EngineLog.emit(
+                            "[AetherEngine] AE#1100 selectAudioTrack(\(selected)): no in-place switch (\(reason)); "
+                            + "rebuilding the session instead",
+                            category: .engine)
+                    }
+                }
+                // The in-place switch was the only way on a forward-only custom source.
+                if self.isCustomSource && !self.customSourceIsSeekable { return }
                 let beforeReload = self.loadGeneration
                 let failure = await self.reloadWithAudioOverride(
                     url: url, audioStreamIndex: Int32(selected), expectedGeneration: beforeReload,
@@ -8734,9 +9149,12 @@ public final class AetherEngine: ObservableObject {
             )
             return
         }
+        // A pick of the title already playing still replaces one queued before it.
+        titleSelectionToken &+= 1
         if activeDiscTitleID == id { return }
 
         EngineLog.emit("[AetherEngine] selectTitle: scheduling switch to title \(id)", category: .engine)
+        let token = titleSelectionToken
         let gen = loadGeneration
         // Stream indices are per title, so an initial subtitle track id named for the old title could
         // activate an unrelated track on the new one. Drop it here (both reload paths read loadedOptions);
@@ -8749,7 +9167,14 @@ public final class AetherEngine: ObservableObject {
             // AE#1061: the custom branch rebuilds exactly as an audio pick does, the URL branch would
             // unwind the host's load() with a CancellationError. Both wait for the load to return.
             await self.awaitLoadInFlightSettled(pick: "selectTitle(\(id))")
+            // Audit LIF-208: the first pick to run used to move the generation with its own teardown,
+            // and every later one was dropped as superseded. The newest pick is the one the viewer wants.
+            guard self.titleSelectionToken == token else {
+                EngineLog.emit("[AetherEngine] selectTitle(\(id)) replaced by a newer pick; dropped", category: .engine)
+                return
+            }
             if case .error = self.state { return }
+            EngineLog.emit("[AetherEngine] selectTitle: switching to title \(id)", category: .engine)
             if custom {
                 // Custom readers (e.g. SMB ISO) have no URL to reopen; rebuild on the retained reader with the
                 // title override, restarting at the new title's head.
@@ -8831,8 +9256,11 @@ public final class AetherEngine: ObservableObject {
 
     /// Most recent sidecar subtitle URL; rehydrated by selectAudioTrack after pipeline reload. Cleared on clearSubtitle/stop.
     var loadedSidecarURL: URL?
+    /// The explicit headers `loadedSidecarURL` was selected with, kept so a rebuild fetches it the same way (audit SUB-204).
+    var loadedSidecarHeaders: [String: String]?
     /// Active secondary sidecar URL, or nil. Mirror of loadedSidecarURL.
     var loadedSecondarySidecarURL: URL?
+    var loadedSecondarySidecarHeaders: [String: String]?
 
     // MARK: - Internal teardown
 
@@ -8940,6 +9368,22 @@ public final class AetherEngine: ObservableObject {
         } else {
             displayCriteria.reset()
         }
+    }
+
+    /// The liveness a session takes from its `LoadOptions`: `isLive`, `isSequentialOrigin` and a fresh
+    /// `liveWindow`. `load` adopts it, and so does every rebuild that runs `stopInternal` and then
+    /// reopens on `loadedOptions` (`reloadWithAudioOverride`), because `stopInternal` clears all three.
+    /// Before that rebuild adopted it, a live session came back from an audio-track switch with
+    /// `isLive == false` and no live window: `startRecording` refused it with `.notLive` until the next
+    /// `load`, and the DVR range stopped publishing.
+    func adoptSessionLiveness(from options: LoadOptions) {
+        isLive = options.isLive
+        isSequentialOrigin = !options.isLive && options.sequentialOrigin
+        // nativeRemoteHLS: DVR window is unbounded (AVPlayer clamps seeks to its real seekable range);
+        // an over-wide published bound only affects range width, not seek landing.
+        liveWindow = options.isLive
+            ? LiveWindow(windowSeconds: options.nativeRemoteHLS ? .greatestFiniteMagnitude : options.dvrWindowSeconds)
+            : nil
     }
 
     /// - Parameter resetDisplayCriteria: When `true` (default), release
@@ -9051,6 +9495,13 @@ public final class AetherEngine: ObservableObject {
             diagnostics.sessionCacheStatus = .inactive
         }
         stopDualLayerOutputRoute()
+        // AE#1095: only the host's stop parks, and not a session that ended in an error: a reopen
+        // after a failure must not be handed the segments it may have failed on.
+        if case .error = state {
+            nativeVideoSession?.parksSegmentsAtStop = false
+        } else {
+            nativeVideoSession?.parksSegmentsAtStop = cacheCleanupReason == .sessionStopped
+        }
         nativeVideoSession?.stop(reason: cacheCleanupReason)
         nativeVideoSession = nil
         nativeSubtitleRenditionsServed = false
@@ -9136,6 +9587,10 @@ public final class AetherEngine: ObservableObject {
         // block for ~0.5 s on a MAT passthrough route. The caller must declare an actual final teardown;
         // the host opt-in (deactivatesAudioSessionOnStop) goes to SharedOutputCoordinator.leave, and the
         // release belongs to the last engine out.
+        if finalTeardown {
+            // Sodalite#256: queued ahead of the release below, while the session is still active.
+            releaseRendererChannelPreference(reason: "final teardown")
+        }
         if finalTeardown && !keepNativeHost {
             let coordinator = SharedOutputCoordinator.shared
             let label = coordinator.label(for: ObjectIdentifier(self))
@@ -9171,6 +9626,7 @@ public final class AetherEngine: ObservableObject {
         activeAudioDecoder = nil
         lastDetectedVideoCodec = AV_CODEC_ID_NONE
         lastRequiresDeinterlaceWarmup = false
+        lastInverseTelecine = false
         interlaceRouteReceiverAtLoad = nil
         playlistShiftSeconds = 0
         liveDisplayShiftSeconds = nil
@@ -9215,11 +9671,13 @@ public final class AetherEngine: ObservableObject {
         cancelSidecarTask()
         stopSubtitleDrainer(reason: .sessionStopped)   // #112 rework: both channels
         resetSubtitleOCRState()                // Phase D
+        resetBitmapTextRecognition()           // AE#1114
         subtitleDrainTargets.removeAll()
         softwareSubtitlePacketStore = nil
         activeEmbeddedSubtitleStreamIndex = -1
         activeSubtitleTrackIndex = nil
         loadedSidecarURL = nil
+        loadedSidecarHeaders = nil
         isSubtitleActive = false
         subtitleCues = []
         pgsStaleArrivalGates = [:]   // #100: both channels; a hold never survives the session
@@ -9229,6 +9687,7 @@ public final class AetherEngine: ObservableObject {
         nativeSubtitleTrackTable = []
         nativeSubtitleReapplyOrdinal = nil
         nativeSubtitleMarkerOrdinal = nil
+        resetNativeSubtitleSelectionState()
         nativeSubtitleTracks = []
         nativeSubtitleReaderParams = nil
         cancelNativeSubtitleReaders()
@@ -9236,6 +9695,7 @@ public final class AetherEngine: ObservableObject {
         cancelSidecarTask(channel: .secondary)
         setSecondarySubtitleIdentity()
         loadedSecondarySidecarURL = nil
+        loadedSecondarySidecarHeaders = nil
         isSecondarySubtitleActive = false
         secondarySubtitleCues = []
         isLoadingSecondarySubtitles = false
@@ -9264,494 +9724,6 @@ public final class AetherEngine: ObservableObject {
         clock.isAtLiveEdge = false
         clock.behindLiveSeconds = 0
     }
-
-    // MARK: - App Lifecycle
-
-    private func setupLifecycleObservers() {
-        #if os(iOS) || os(tvOS)
-        let nc = NotificationCenter.default
-
-        // Tear the VIDEO pipeline down on background. Pausing left live sessions frozen across multi-hour
-        // tvOS suspension: AVPlayer decode session in mediaserverd + loopback sockets + AVIO connection all
-        // stayed allocated; on resume that wedged mediaserverd system-wide until reboot. teardownVideoForBackground()
-        // releases the decode session synchronously so nothing crosses into suspension.
-        //
-        // AUDIO (music) keeps playing in the background (UIBackgroundModes audio). Flipping state to .paused
-        // while AVPlayer keeps playing desyncs MPNowPlayingInfoPropertyPlaybackRate, breaking the Now-Playing
-        // badge + Siri Remote routing. Skip teardown for audio backends.
-        let bgObserver = nc.addObserver(
-            forName: UIApplication.didEnterBackgroundNotification,
-            object: nil, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                guard let self = self else { return }
-                self.noteDidEnterBackground()
-                await self.applyBackgroundPolicy()
-            }
-        }
-        lifecycleObservers.append(bgObserver)
-        let fgObserver = nc.addObserver(
-            forName: UIApplication.didBecomeActiveNotification,
-            object: nil, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                #if os(iOS)
-                self.cancelBackgroundGraceWindow()
-                self.softwareHost?.exitBackgroundAudioOnly()
-                #endif
-                // AE#588: read the flag before clearing it. `didBecomeActive` also follows a resign that
-                // never backgrounded the app (a system alert, a volume HUD), and the user cannot have
-                // reached the output format in that gap, so only a real return forgets the refusal.
-                let returnedFromBackground = self.isBackgrounded
-                self.isBackgrounded = false
-                if returnedFromBackground { Self.clearPanelRefusalOnForegroundReturn() }
-                self.backgroundActionOwed = false
-                self.noteVideoPresentationToHost()
-            }
-        }
-        lifecycleObservers.append(fgObserver)
-
-        // AE#597: mediaserverd can reset or be lost underneath a running process, and the platform
-        // contract is that every audio and video object the process holds is invalid afterwards and
-        // must be rebuilt. Nothing here observed that, so a session came back from a suspension,
-        // reused the AVPlayer it had deliberately kept (Sodalite#149), and spent its whole recovery
-        // ladder reloading onto an object that could no longer work: item after item reaching
-        // readyToPlay with no usable tracks and failing with CoreMedia 'nope'.
-        //
-        // The flag is consumed by the next load rather than acted on here, because a reset says
-        // nothing about whether anyone still wants to watch: the host decides that, and the engine
-        // only has to stop pretending its old objects survived.
-        for name in [AVAudioSession.mediaServicesWereResetNotification,
-                     AVAudioSession.mediaServicesWereLostNotification] {
-            let observer = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
-                let lost = note.name == AVAudioSession.mediaServicesWereLostNotification
-                Task { @MainActor in self?.noteMediaServicesReset(lost: lost) }
-            }
-            lifecycleObservers.append(observer)
-        }
-
-        #if os(iOS) || os(tvOS)
-        AudioRouteDescription.changeLogger
-        #endif
-
-        #if os(iOS) || os(tvOS)
-        installRouteRemovalObserver()
-        installChannelCountChangeObserver()
-        #endif
-
-        #if os(iOS)
-        let routeObserver = nc.addObserver(
-            forName: AVAudioSession.routeChangeNotification,
-            object: AVAudioSession.sharedInstance(), queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.recomputeAirPlayPictureStaysLocal()
-                self?.recheckInterlaceRouteForAirPlayReceiver()
-            }
-        }
-        lifecycleObservers.append(routeObserver)
-        #endif
-
-        // Foreign-session interruption handling (Sodalite device-verify 2026-07-15): a live-camera
-        // PiP re-claims the audio session on every play() and the system pauses AVPlayer ~10ms after
-        // .playing (interruption BEGAN reason=default). The system pause never goes through pause(),
-        // so the native host's durable playIntent (#122) survives the interruption and anchors the
-        // resume decision. Resume fires on ENDED only when the system explicitly grants .shouldResume
-        // (calls, Siri); sessions that end without it (the camera PiP closing) stay paused by design,
-        // the user resumes manually. An explicit user pause() disarms the resume.
-        let interruptionObserver = nc.addObserver(
-            forName: AVAudioSession.interruptionNotification,
-            object: AVAudioSession.sharedInstance(), queue: .main
-        ) { [weak self] note in
-            let info = note.userInfo ?? [:]
-            let began = (info[AVAudioSessionInterruptionTypeKey] as? UInt)
-                .flatMap(AVAudioSession.InterruptionType.init(rawValue:)) == .began
-            let optionsRaw = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-            #if os(iOS)
-            let reason = (info[AVAudioSessionInterruptionReasonKey] as? UInt).map(String.init) ?? "n/a"
-            #else
-            let reason = "n/a"
-            #endif
-            Task { @MainActor in
-                guard let self else { return }
-                let session = AVAudioSession.sharedInstance()
-                if began {
-                    let intent = self.nativeHost?.transportIntentIsPlaying ?? (self.state == .playing)
-                    let stateEligible: Bool
-                    switch self.state {
-                    case .idle, .error: stateEligible = false
-                    default: stateEligible = true
-                    }
-                    self.resumeAfterInterruption = intent && stateEligible
-                    // An idle or failed session has no playback to protect, and a stale BEGAN must not
-                    // leave a later session unplayable.
-                    if stateEligible { self.noteAudioInterruptionBegan() }
-                    EngineLog.emit("[AetherEngine] AVAudioSession interruption BEGAN reason=\(reason) resumeArmed=\(self.resumeAfterInterruption) otherAudio=\(session.isOtherAudioPlaying) silenceHint=\(session.secondaryAudioShouldBeSilencedHint)", category: .engine)
-                } else {
-                    let shouldResume = AVAudioSession.InterruptionOptions(rawValue: optionsRaw).contains(.shouldResume)
-                    // Background: only audio backends may resume (video is torn down / must not restart unseen).
-                    #if os(iOS)
-                    let backgroundSafe = !self.isBackgrounded
-                        || self.audioAVPlayerActive || self.audioHost != nil || self.softwareHost != nil
-                    #else
-                    let backgroundSafe = true
-                    #endif
-                    let deferredPlay = self.noteAudioInterruptionEnded()
-                    let firing = Self.interruptionEndShouldPlay(
-                        armed: self.resumeAfterInterruption, shouldResume: shouldResume,
-                        deferredPlay: deferredPlay, backgroundSafe: backgroundSafe)
-                    let pausesBefore = self.userPauseCount
-                    let loadBefore = self.loadGeneration
-                    EngineLog.emit("[AetherEngine] AVAudioSession interruption ENDED shouldResume=\(shouldResume) otherAudio=\(session.isOtherAudioPlaying) resumeArmed=\(self.resumeAfterInterruption) autoResume=\(firing) deferredPlay=\(deferredPlay)", category: .engine)
-                    if firing {
-                        self.resumeAfterInterruption = false
-                        // AE#549: the native path gets its session back from AVFoundation, the renderer
-                        // paths own theirs and nothing reactivated it for them. An interrupted session
-                        // that is not made active again stops the audio device, and with it the
-                        // synchronizer timebase every software and audio-only session reads as its
-                        // master clock: the field log resumed on paper (`autoResume=true`) and stood
-                        // still for two minutes. Awaited, so the session is active before play() runs.
-                        if self.softwareHost != nil || self.audioHost != nil {
-                            EngineLog.emit("[AetherEngine] AE#549: reactivating the renderer audio session before the resume",
-                                           category: .engine)
-                            await self.activateRendererAudioSession()
-                        }
-                        // A pause pressed while the session was being reactivated wins.
-                        guard self.userPauseCount == pausesBefore, self.loadGeneration == loadBefore else { return }
-                        self.play()
-                    }
-                }
-            }
-        }
-        lifecycleObservers.append(interruptionObserver)
-        #endif
-    }
-
-    // MARK: Owed background decision (audit CORE-2, LIF-101)
-
-    /// Audit LIF-101: whether a background decision can be made now. Not while a load is in flight:
-    /// a teardown there unwinds the host's `load()` with the `CancellationError` that means "a newer
-    /// load or stop took over", and the host treats it as a supersede (no observers, no start report,
-    /// a spinner that never clears).
-    nonisolated static func backgroundDecisionSettles(state: PlaybackState, loadInFlight: Bool) -> Bool {
-        !loadInFlight && !backgroundActionIsOwed(state: state)
-    }
-
-    private var backgroundDecisionMustWait: Bool {
-        !Self.backgroundDecisionSettles(state: state, loadInFlight: loadInFlight)
-    }
-
-    var loadInFlight: Bool { loadInFlightGeneration == loadGeneration }
-
-    /// AE#1061: a track or title pick that lands while a load is still running waits for that load to
-    /// return before it rebuilds. The load publishes `audioTracks` before its display handshake, and a
-    /// rebuild that superseded it there found none of the load's panel answers (they are stored only
-    /// once the handshake settles), so it routed a Dolby Vision title media-direct onto a panel that
-    /// was mid-switch into DV, and left `videoFormat` at `.sdr` for the session. It also unwound the
-    /// host's `load()` with a `CancellationError`, which a host reads as a supersede (LIF-101). Waiting
-    /// costs the pick the rest of the load; a host that knows its track up front passes it to `load`
-    /// as `audioSourceStreamIndex` and pays nothing.
-    ///
-    /// Returns as soon as the load the caller saw is no longer the one in flight: it returned, or a
-    /// stop() or newer load took over (both move the generation), which the caller's own generation
-    /// guard then turns away.
-    func awaitLoadInFlightSettled(pick: String) async {
-        guard loadInFlight else { return }
-        let generation = loadGeneration
-        EngineLog.emit(
-            "[AetherEngine] \(pick) waits for the load in flight to settle its route before it rebuilds (#1061)",
-            category: .engine)
-        while loadInFlightGeneration == generation, loadGeneration == generation, !Task.isCancelled {
-            await withCheckedContinuation { loadSettleWaiters.append($0) }
-        }
-    }
-
-    private func resumeLoadSettleWaiters() {
-        guard !loadSettleWaiters.isEmpty else { return }
-        let waiters = loadSettleWaiters
-        loadSettleWaiters = []
-        for waiter in waiters { waiter.resume() }
-    }
-
-    func beginLoadInFlight(_ generation: UInt64) {
-        loadInFlightGeneration = generation
-    }
-
-    /// Called from the load's own exit, which is the settle point a state it passes through is not.
-    func endLoadInFlight(_ generation: UInt64) {
-        guard loadInFlightGeneration == generation else { return }
-        loadInFlightGeneration = nil
-        settleOwedBackgroundAction()
-        settleOwedUpscaleNativeReturn()
-    }
-
-    /// didEnterBackground's bookkeeping. Audit CORE-2: a load or seek in flight has a pipeline
-    /// (loopback server, AVIO connection, the item) but no settled state to judge it by, and it
-    /// settles into `.playing` in the background with nothing left to look again. Owe it the decision.
-    func noteDidEnterBackground() {
-        isBackgrounded = true
-        backgroundActionOwed = backgroundDecisionMustWait
-        noteVideoPresentationToHost()
-    }
-
-    /// Tells the software host whether a refused video rebuild may be retried now. A backgrounded app with
-    /// picture-in-picture on still shows the picture, and the software host keeps decoding for it, so only
-    /// a background with no picture window counts as "nothing is showing video". Also called when a load
-    /// installs a new host, which would otherwise start out believing it is on screen.
-    func noteVideoPresentationToHost() {
-        softwareHost?.noteAppInBackground(isBackgrounded && !pictureInPictureActive)
-    }
-
-    /// Audit LIF-105: the PiP window closed while backgrounded, so nothing keeps the app running and
-    /// the wedge-safe teardown is due. Through the owed funnel, so a load or seek in flight in the
-    /// window is torn down once it settles instead of never.
-    func settleBackgroundDecisionAfterPictureInPictureClosed() {
-        guard isBackgrounded, !audioAVPlayerActive, audioHost == nil, softwareHost == nil else { return }
-        backgroundActionOwed = true
-        settleOwedBackgroundAction()
-    }
-
-    /// Called from the `state` didSet and from a load's exit. A decision owed since the app went to
-    /// the background is made once the session has settled into a transport state.
-    private func settleOwedBackgroundAction() {
-        guard backgroundActionOwed, !backgroundDecisionMustWait else { return }
-        backgroundActionOwed = false
-        guard isBackgrounded, state == .playing || state == .paused else { return }
-        EngineLog.emit(
-            "[AetherEngine] background: an owed decision settled (a load or seek in flight, or a "
-            + "retained paused session resuming, AE#870; state=\(state)); applying the background "
-            + "policy now (audit CORE-2)",
-            category: .engine)
-        Task { @MainActor [weak self] in await self?.runOwedBackgroundPolicy() }
-    }
-
-    private func runOwedBackgroundPolicy() async {
-        if let policy = owedBackgroundPolicyForTesting {
-            await policy(self)
-            return
-        }
-        #if os(iOS) || os(tvOS)
-        await applyBackgroundPolicy()
-        #endif
-    }
-
-    /// The synchronous half of the background teardown. stopInternal's replaceCurrentItem(nil) +
-    /// VTDecompressionSession invalidation frees the shared mediaserverd decode session.
-    /// keepNativeHost=true preserves the NativeAVPlayerHost shell for AVKit's Now-Playing registration
-    /// (issue #15); keepCustomReader=true retains the byte-source reader.
-    /// clock.currentTime/loadedURL/loadedOptions are preserved so reloadAtCurrentPosition() resumes correctly.
-    func releaseVideoPipelineForBackground() {
-        // #357: park the selection first. The foreground reload snapshots at reload time, which on
-        // this path is long after stopInternal wiped what it wants.
-        captureBackgroundTeardownSelection()
-        // AE#597: this path emitted nothing at all, so a field log could not say whether the
-        // session was released before a suspension or carried through it whole. Which of the two
-        // happened is the first question every wake-from-sleep report asks.
-        EngineLog.emit(
-            "[AetherEngine] #597 background teardown: releasing the video pipeline "
-            + "(backend=\(playbackBackend), state=\(state))",
-            category: .engine)
-        let teardownStart = DispatchTime.now()
-        stopInternal(resetDisplayCriteria: false, keepNativeHost: true, keepCustomReader: true)
-        releaseSubtitleProxyForBackground()
-        // Session torn down; host will reload + repause on foreground return.
-        state = .paused
-        let teardownMs = Double(
-            DispatchTime.now().uptimeNanoseconds - teardownStart.uptimeNanoseconds) / 1_000_000
-        EngineLog.emit(
-            "[AetherEngine] #597 background teardown done in "
-            + "\(String(format: "%.0f", teardownMs))ms; the audio session and the native host "
-            + "shell stay",
-            category: .engine)
-    }
-
-    /// AE#597: `stopInternal` does not touch the proxy, so without this its loopback socket rides
-    /// the suspension. Both background teardowns call it, the awaited one and the synchronous
-    /// backstop the system takes when it reclaims the grace assertion early.
-    private func releaseSubtitleProxyForBackground() {
-        guard Self.shouldReleaseSubtitleProxyForBackground(
-            hasProxy: remoteHLSSubtitleProxy != nil, isCustomSource: isCustomSource) else { return }
-        remoteHLSSubtitleProxy?.tearDown()
-        remoteHLSSubtitleProxy = nil
-        injectedSubtitleRenditionNames = [:]
-        detachRemoteHLSCueClock()   // AE#616
-        EngineLog.emit(
-            "[AetherEngine] #597 background teardown: remote-HLS subtitle proxy released",
-            category: .engine)
-    }
-
-    #if os(iOS) || os(tvOS)
-    /// What didEnterBackground does with the running session. Runs again when a load or seek that
-    /// was in flight at that moment settles while the app is still in the background (audit CORE-2).
-    private func applyBackgroundPolicy() async {
-        guard isBackgrounded else { return }
-        // Audit LIF-101: a load in flight settles this from its own exit (`endLoadInFlight`).
-        if backgroundDecisionMustWait {
-            backgroundActionOwed = true
-            return
-        }
-        #if os(iOS)
-        // Keep the video pipeline alive for PiP / background audio while the app stays running.
-        // Wedge-safe: a pause while backgrounded tears down via pause(), so nothing crosses
-        // an idle suspension.
-        let keepAlive = Self.shouldKeepVideoAlive(enabled: backgroundPlaybackEnabled,
-                                                  pipActive: pictureInPictureActive,
-                                                  state: state)
-        let supportsGrace = true
-        #else
-        // tvOS: only an active PiP window defers the wedge-safe teardown (the system keeps the app
-        // running while its PiP window lives); no grace window, no background-audio case. The
-        // pictureInPictureActive didSet tears down the moment PiP ends while still backgrounded.
-        let keepAlive = Self.shouldKeepVideoAliveTV(enabled: backgroundPlaybackEnabled,
-                                                    pipActive: pictureInPictureActive)
-        let supportsGrace = false
-        #endif
-        let action = Self.backgroundAction(
-            isAudioBackend: audioAVPlayerActive || audioHost != nil,
-            hasSoftwareHost: softwareHost != nil,
-            softwareHostHasAudio: softwareHost?.deliversAudio == true,
-            keepVideoAlive: keepAlive,
-            pipActive: pictureInPictureActive,
-            state: state,
-            retainPausedVideoPipeline: retainsVideoPipelineWhenBackgrounded
-        )
-        switch Self.backgroundStep(
-            action: action,
-            state: state,
-            supportsGraceWindow: supportsGrace,
-            graceSeconds: backgroundTeardownGraceSeconds
-        ) {
-        case .perform(.doNothing):
-            return
-        case .perform(.enterSoftwareAudioOnly):
-            softwareHost?.enterBackgroundAudioOnly()
-        case .perform(.teardownVideo):
-            if keepAlive {
-                EngineLog.emit("[AetherEngine] AE#739 the software host renders no audio, releasing it "
-                               + "instead of entering background audio-only", category: .engine)
-            }
-            await teardownVideoForBackground()
-        case .deferTeardown(let seconds):
-            #if os(iOS)
-            scheduleBackgroundGraceTeardown(afterSeconds: seconds)
-            #endif
-        }
-    }
-
-    /// Release the video pipeline before tvOS suspension (`releaseVideoPipelineForBackground`).
-    ///
-    /// A UIApplication background-task assertion is held across teardown so the loopback server's detached
-    /// socket close (HLSVideoEngine.stop drains the producer up to 3 s) completes before suspension.
-    private func teardownVideoForBackground() async {
-        let app = UIApplication.shared
-        let bgTask = app.beginBackgroundTask(withName: "AetherEngine.bgVideoTeardown")
-        releaseVideoPipelineForBackground()
-        // Wait for the loopback server's detached cleanup (<=3 s producer drain + socket shutdown) before releasing.
-        try? await Task.sleep(nanoseconds: 3_500_000_000)
-        if bgTask != .invalid { app.endBackgroundTask(bgTask) }
-    }
-
-    #if os(iOS)
-    // MARK: #127 paused-background grace window
-
-    /// Hold the paused pipeline alive under a background-task assertion for the grace window, then
-    /// re-evaluate and tear down. didBecomeActive cancels the window, making a quick app switch free.
-    private func scheduleBackgroundGraceTeardown(afterSeconds seconds: Double) {
-        guard backgroundGraceTask == nil else { return }  // window already armed
-        let app = UIApplication.shared
-        let assertion = app.beginBackgroundTask(withName: "AetherEngine.bgGraceWindow") { [weak self] in
-            // System reclaimed the window early. UIKit calls this on the main thread; the synchronous
-            // stopInternal releases the decode session, the 3.5 s socket drain is skipped (no time).
-            MainActor.assumeIsolated {
-                self?.expireBackgroundGraceNow()
-            }
-        }
-        guard assertion != .invalid else {
-            // Background execution unavailable: fall back to the immediate teardown.
-            Task { @MainActor in await self.teardownVideoForBackground() }
-            return
-        }
-        backgroundGraceAssertion = assertion
-        // Clamp: the system allowance is ~30 s; longer values would just move the work into the
-        // expiration backstop (and an unbounded host value must not overflow the ns conversion).
-        let window = min(max(0, seconds), 60)
-        EngineLog.emit("[AetherEngine] background grace window armed (\(String(format: "%.0f", window))s) before paused teardown (#127)", category: .engine)
-        backgroundGraceTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(window * 1_000_000_000))
-            guard let self, !Task.isCancelled else { return }
-            await self.fireBackgroundGraceTeardown()
-        }
-    }
-
-    /// Grace expiry: re-evaluate the background action (PiP can start and lock-screen play can resume
-    /// mid-window) and perform it without further deferral.
-    private func fireBackgroundGraceTeardown() async {
-        backgroundGraceTask = nil
-        if isBackgrounded, backgroundDecisionMustWait {
-            // Audit LIF-101: a load the host started inside the window gets the decision at its exit.
-            backgroundActionOwed = true
-        } else if isBackgrounded {
-            switch currentBackgroundAction() {
-            case .teardownVideo:
-                EngineLog.emit("[AetherEngine] background grace window expired, tearing down paused pipeline (#127)", category: .engine)
-                await teardownVideoForBackground()
-            case .enterSoftwareAudioOnly:
-                softwareHost?.enterBackgroundAudioOnly()
-            case .doNothing:
-                EngineLog.emit("[AetherEngine] background grace window expired, session now kept alive (#127)", category: .engine)
-            }
-        }
-        endBackgroundGraceAssertion()
-    }
-
-    /// Expiration-handler backstop: synchronous minimal teardown before the assertion is force-ended.
-    private func expireBackgroundGraceNow() {
-        backgroundGraceTask?.cancel()
-        backgroundGraceTask = nil
-        if isBackgrounded, currentBackgroundAction() == .teardownVideo {
-            EngineLog.emit("[AetherEngine] background grace assertion expired early, synchronous teardown (#127)", category: .engine)
-            captureBackgroundTeardownSelection()   // #357, as in teardownVideoForBackground
-            stopInternal(resetDisplayCriteria: false, keepNativeHost: true, keepCustomReader: true)
-            releaseSubtitleProxyForBackground()
-            state = .paused
-        }
-        endBackgroundGraceAssertion()
-    }
-
-    private func cancelBackgroundGraceWindow() {
-        guard backgroundGraceTask != nil || backgroundGraceAssertion != .invalid else { return }
-        backgroundGraceTask?.cancel()
-        backgroundGraceTask = nil
-        endBackgroundGraceAssertion()
-        EngineLog.emit("[AetherEngine] background grace window cancelled, session survives the app switch (#127)", category: .engine)
-    }
-
-    private func endBackgroundGraceAssertion() {
-        guard backgroundGraceAssertion != .invalid else { return }
-        UIApplication.shared.endBackgroundTask(backgroundGraceAssertion)
-        backgroundGraceAssertion = .invalid
-    }
-
-    /// Live recomputation of the keepalive + background action for grace-window re-evaluation.
-    private func currentBackgroundAction() -> BackgroundAction {
-        let keepAlive = Self.shouldKeepVideoAlive(
-            enabled: backgroundPlaybackEnabled,
-            pipActive: pictureInPictureActive,
-            state: state
-        )
-        return Self.backgroundAction(
-            isAudioBackend: audioAVPlayerActive || audioHost != nil,
-            hasSoftwareHost: softwareHost != nil,
-            softwareHostHasAudio: softwareHost?.deliversAudio == true,
-            keepVideoAlive: keepAlive,
-            pipActive: pictureInPictureActive,
-            state: state,
-            retainPausedVideoPipeline: retainsVideoPipelineWhenBackgrounded
-        )
-    }
-    #endif
-    #endif
 }
 
 /// AE#444 follow-up (Sodalite#104): what a resume after a long pause had to do, for a host that wants
@@ -9791,6 +9763,12 @@ public enum AetherEngineError: Error, LocalizedError {
     /// AE#460: this session cannot be rebuilt in place. Read `sessionReloadRefusal` to ask the same
     /// question without attempting the reload.
     case sessionNotReloadable(SessionReloadRefusal)
+    /// `LoadOptions.timelineOrigin` was set on a load that is not a URL on the `nativeRemoteHLS` route,
+    /// the only one whose playlists the engine can put the origin's gap in front of.
+    case timelineOriginNeedsRemoteHLS
+    /// The local relay that carries a `timelineOrigin` could not be stood up, so the load stops rather
+    /// than play the stream on its own clock.
+    case timelineOriginRelayUnavailable
 
     public var errorDescription: String? {
         switch self {
@@ -9807,6 +9785,10 @@ public enum AetherEngineError: Error, LocalizedError {
                 : "\(named) name the session and cannot be changed by a session-preserving reload; load the source again to change them"
         case .sessionNotReloadable(let refusal):
             return "The session cannot be rebuilt at its current position: \(refusal)"
+        case .timelineOriginNeedsRemoteHLS:
+            return "timelineOrigin needs LoadOptions.nativeRemoteHLS and a URL source"
+        case .timelineOriginRelayUnavailable:
+            return "The local relay for timelineOrigin could not start"
         }
     }
 }
