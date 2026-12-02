@@ -153,11 +153,10 @@ Notes:
 | File | What it does |
 | --- | --- |
 | `SpatialAudioBridge.swift` | TrueHD Atmos / DTS:X packets in, the layout's bed out as APAC or PCM packets on the source timeline (optional components). |
-| `BedRegression.swift` | Builds every output from the stream's own bed, per band, steered by the elements' cross-spectra; never an element signal (W = R · A; DTS:X folds W = D + (R − D · F) · A). |
-| `ObjectAudioPlacement.swift` | Each element's gains towards the layout from its metadata: point sources, no ramps. Mixes no audio. |
+| `ObjectAudioRenderer.swift` | Branch `exact-heights`: the exact render, every element rendered into the layout from its metadata with ramps, as in 7.56.0 (upstream's `BedRegression` and `ObjectAudioPlacement` are not on this branch). |
 | `AllocentricPanner.swift` | Constant-power point-source gains in the allocentric room model, TS 103 448 speaker targets. |
-| `TrueHDObjectAudioDecoder.swift` | LibTrueHD: the channel presentation plus the object presentation, without matrix interpolation. |
-| `DTSXObjectAudioDecoder.swift` | FFmpeg `dca` with `x_heights`: the 7.1 bed as coded plus the four heights and their folds. |
+| `TrueHDObjectAudioDecoder.swift` | LibTrueHD 3.1.0 (branch `exact-heights`): the object presentation decoded exactly, matrix interpolation included, for the object renderer. |
+| `DTSXObjectAudioDecoder.swift` | FFmpeg `dca` with `x_heights`: the standard presentation's 7.1 bed and four heights, one channel per speaker (branch `exact-heights`). |
 | `SpatialBedOutput.swift` | `SpatialBedFormat` (PCM or APAC, and the route rule `.render` uses), the bed buffers and packets, `PCMBedPacker`, the 24-bit PCM sink next to `APACEncodePipeline`, and `BinauralBedSink`, which renders the bed binaurally before packing it as stereo. |
 | `SoftwareAPACProducer.swift` | Software path: TrueHD Atmos / DTS:X rendered into a speaker bed through `SpatialAudioBridge` as APAC or PCM, handed to the audio renderer as sample buffers. |
 | `SpatialSpeakerLayout.swift` | `SpatialSpeakerLayout` / `SpatialSpeaker`: the public speaker beds object audio is rendered into. |
