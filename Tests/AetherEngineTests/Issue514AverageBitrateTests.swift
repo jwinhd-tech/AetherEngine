@@ -171,27 +171,28 @@ struct Issue514AverageBitrateTests {
         ledger.record(.video, pts: 1.04, bytes: 100)
         ledger.record(.video, pts: 1.0, bytes: 100)
         #expect(ledger.entryCount == 2)
-        #expect(ledger.consume(from: 0, to: 2) == 200)
+        #expect(ledger.bytes(from: 0, to: 2) == 200)
     }
 
     @Test("B-frame reorder inserts in place, a re-read from far behind drops what lies ahead")
     func reorderAndReread() {
         let ledger = PlayedMediaLedger()
         for pts in [0.0, 0.12, 0.04, 0.08, 0.24, 0.16, 0.20] { ledger.record(.video, pts: pts, bytes: 10) }
-        #expect(ledger.consume(from: 0.04, to: 0.20) == 40)
+        #expect(ledger.bytes(from: 0.04, to: 0.20) == 40)
         ledger.record(.video, pts: 10, bytes: 10)
         ledger.record(.video, pts: 11, bytes: 10)
         ledger.record(.video, pts: 5, bytes: 10)
-        #expect(ledger.consume(from: 5, to: 12) == 10, "10 and 11 lie ahead of the re-read and are gone")
+        #expect(ledger.bytes(from: 5, to: 12) == 10, "10 and 11 lie ahead of the re-read and are gone")
     }
 
-    @Test("consuming a span forgets everything before it")
-    func consumePrunes() {
+    @Test("reading a span leaves it in the ledger, so the playhead can cross it again")
+    func readingKeepsTheSpan() {
         let ledger = PlayedMediaLedger()
         Self.feed(ledger, from: 0, to: 10)
-        _ = ledger.consume(from: 4, to: 5)
-        #expect(ledger.consume(from: 0, to: 5) == 0)
-        #expect(ledger.consume(from: 5, to: 10) > 0)
+        let first = ledger.bytes(from: 4, to: 5)
+        #expect(first > 0)
+        #expect(ledger.bytes(from: 4, to: 5) == first)
+        #expect(ledger.bytes(from: 0, to: 4) > 0)
     }
 
     // MARK: - The playhead

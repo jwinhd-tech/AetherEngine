@@ -13,9 +13,10 @@ public struct LiveTelemetry: Equatable, Sendable {
     /// played video and audio packets presented in that span, over the media seconds it covered
     /// (AE#514). Not the transfer, which is `networkThroughputMbps`: a read-ahead, a re-fetch after a
     /// seek and a live source draining into its DVR window while paused all move bytes that nobody
-    /// played. Stands still through a pause, on live too. nil until the playhead has crossed a span the
-    /// session has bytes for. The remote-HLS bypass has no demuxer, so on that route this is the playing
-    /// variant's declared BANDWIDTH.
+    /// played. Stands still through a pause, on live too. Follows a skip back into what the session already
+    /// read, and after a seek moves to the landing on its first measured second. nil until the playhead has
+    /// crossed a span the session has bytes for, and again after about 10 s of playback with none. The
+    /// remote-HLS bypass has no demuxer, so on that route this is the playing variant's declared BANDWIDTH.
     public let instantBitrateMbps: Double?
     /// Lifetime mean of the same quotient: every played byte over every media second played this
     /// session (AE#514). A seek charges nothing for the span it jumped, a pause and the tail after
@@ -24,9 +25,11 @@ public struct LiveTelemetry: Equatable, Sendable {
     /// where the master omits it. nil until something was played: like `networkThroughputMbps`, a value
     /// that cannot be measured yet is a gap, never a zero.
     public let averageBitrateMbps: Double?
-    /// Live bitrate of the audio bridge's encoded output, or nil when no bridge is active (stream-copy /
-    /// AVPlayer-native path) or before the first delta. Measured from the bridge's cumulative output-byte
-    /// counter, since the common FLAC bridge is lossless VBR and has no fixed configured rate.
+    /// Rate of the audio bridge's encoded output the playhead crossed, over about the last 10 s of
+    /// playback, metered like `instantBitrateMbps` (the common FLAC bridge is lossless VBR and has no fixed
+    /// configured rate). Not the encoder's pace, which runs ahead of playback while the producer reads
+    /// ahead. nil when no bridge is active (stream-copy / AVPlayer-native path) or before the first
+    /// measured second.
     public let audioBridgeBitrateMbps: Double?
     /// What the object renderer is doing while `objectAudioRendering` plays TrueHD Atmos or DTS:X:
     /// the bed it renders into and the objects the track declares, plays and lifts. nil on every

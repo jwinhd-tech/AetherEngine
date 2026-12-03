@@ -12,6 +12,18 @@ the public-API contract.
 
 ### Fixed
 
+- **The bitrate fields keep reading after a skip back (AE#514).** The played-media ledger dropped every
+  span the playhead read, and everything a seek jumped over. A skip back plays from AVPlayer's buffer, the
+  segment cache or the software packet store, which nothing records again, so `instantBitrateMbps` and
+  `averageBitrateMbps` held their last values until the playhead passed the old spot. The ledger now keeps
+  the session, older packets summed into short spans. That also lifts a cap a TrueHD track (about 1,200
+  packets a second) filled within four minutes of read-ahead, after which the fields stopped even without a
+  seek. After a seek the instant value moves to the landing on its first measured second, and a long
+  unmeasured stretch reads nil instead of the last value.
+- **`audioBridgeBitrateMbps` is the rate of the audio played, not the encoder's pace.** It was taken off
+  the bridge's byte counter, so it read many times the track's rate while the producer read ahead, and 0
+  while the producer was parked or a seek replayed segments already cut. It is now metered like the media
+  bitrate, over the bridge's output the playhead crossed.
 - **A subtitle side reader yields to software sessions too (#240).** The side reader leaves the source
   link to the video path while it fetches, but only the native segment producer ever claimed the link.
   On a software session (the Dolby Vision FEL route, DVDs, the software codecs) the side reader read

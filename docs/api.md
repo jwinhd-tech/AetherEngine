@@ -2363,6 +2363,9 @@ if let wider = await scanner.advance(playhead: now) { engine.setFillPictureArea(
 **On the loopback and software routes**, `instantBitrateMbps` and `averageBitrateMbps` are the rate of the MEDIA played, not of the transfer (AE#514). They count the bytes of the video and audio packets the playhead crossed, over the media seconds it crossed: about the last 10 s for the first, the whole session for the second.
 
 - Read-ahead, a re-fetch after a seek, and a paused live source filling its DVR window do not move them. Both stand still through a pause.
+- They follow the playhead anywhere the session has read: a skip back into AVPlayer's buffer, the segment cache or the software packet store is metered, though nothing is read again.
+- After a seek, `instantBitrateMbps` keeps its value until the first second at the landing is measured, then reads the landing alone, not a blend of two places.
+- Playback over a span the session holds no bytes for is left out of both. If it lasts as long as the instant window, `instantBitrateMbps` turns nil instead of holding its last value.
 - The transfer rate is `networkThroughputMbps`.
 
 **On `.remoteBypass`** it is fed from AVPlayer's access log alone:
@@ -2378,7 +2381,7 @@ if let wider = await scanner.advance(playhead: now) { engine.setFillPictureArea(
 
 | Field | Unit and route |
 | --- | --- |
-| `audioBridgeBitrateMbps` | Mbps of the audio bridge's encoded output on the loopback route, measured from its byte counter (the FLAC bridge is lossless VBR and has no fixed rate). nil without a bridge (stream copy, AVPlayer-native audio) and before the first measurement interval. |
+| `audioBridgeBitrateMbps` | Mbps of the audio bridge's encoded output the playhead crossed on the loopback route, over about the last 10 s of playback, like `instantBitrateMbps` (the FLAC bridge is lossless VBR and has no fixed rate). Not the encoder's pace, which runs far ahead of playback while the producer reads ahead and stops while it is parked. nil without a bridge (stream copy, AVPlayer-native audio) and before the first measured second. |
 | `observedFps` | Frames per second presented. nil on native, where AVPlayer has no usable live counter. |
 | `droppedFrameCount` | Frames the display dropped this session: the access log on native, the render synchronizer on software. nil where the OS has no `videoPerformanceMetrics`. |
 | `forwardBufferSeconds` | Seconds of AVPlayer's loaded range ahead of the playhead. nil on software. |

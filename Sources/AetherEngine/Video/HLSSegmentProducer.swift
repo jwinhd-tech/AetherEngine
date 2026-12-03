@@ -3382,6 +3382,18 @@ final class HLSSegmentProducer: @unchecked Sendable {
                       bytes: Int(packet.pointee.size))
     }
 
+    /// The audio bridge's encoded output, for `audioBridgeBitrateMbps`. The bridge stamps it in its encoder
+    /// time base on the source axis, the axis the video segments are cut on, so the meter reads it with
+    /// the same playhead. Called before the packet is rescaled for the muxer.
+    private func recordBridgedAudio(_ packet: UnsafeMutablePointer<AVPacket>, audio: AudioConfig) {
+        guard let ledger = playedMediaLedger, packet.pointee.size > 0 else { return }
+        let ticks = packet.pointee.pts != Int64.min ? packet.pointee.pts : packet.pointee.dts
+        let timeBase = audio.inputTimeBase
+        guard ticks != Int64.min, timeBase.num > 0, timeBase.den > 0 else { return }
+        ledger.record(.bridgedAudio, pts: Double(ticks) * Double(timeBase.num) / Double(timeBase.den),
+                      bytes: Int(packet.pointee.size))
+    }
+
     private func readNextSourcePacketMerged() throws -> (packet: UnsafeMutablePointer<AVPacket>, origin: PacketOrigin)? {
         // AE#684: `HLSLiveIngestReader.pumpJoinIsSpent` reads "parked on EITHER reader" as "nothing
         // more is cut", which holds only while one thread reads both of them in turn.
@@ -5071,6 +5083,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
             for fp in bridge.flush() {
                 let fpSeg = bridgedAudioSegmentIndex(fp, audio: audio)
                 if let muxer = ensureMuxer(forSegmentIndex: fpSeg) {
+                    recordBridgedAudio(fp, audio: audio)
                     fp.pointee.stream_index = muxer.audioOutputStreamIndex
                     av_packet_rescale_ts(fp, audio.inputTimeBase, muxer.muxerAudioTimeBase)
                     _ = muxer.writePacket(fp)
@@ -5125,6 +5138,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                 muxerGone = true
                 continue
             }
+            recordBridgedAudio(fp, audio: audio)
             fp.pointee.stream_index = muxer.audioOutputStreamIndex
             av_packet_rescale_ts(fp, audio.inputTimeBase, muxer.muxerAudioTimeBase)
             let prime = copyAudioPrimeCandidate(fp)

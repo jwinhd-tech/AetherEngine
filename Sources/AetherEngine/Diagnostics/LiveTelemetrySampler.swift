@@ -111,15 +111,18 @@ final class LiveTelemetrySampler {
 
     private var byteWindow = RollingWindow<Int64>(capacity: 10, zero: 0)   // 10-second rolling window
     private var frameWindow = RollingWindow<Int>(capacity: 10, zero: 0)
-    private var bridgeByteWindow = RollingWindow<Int64>(capacity: 10, zero: 0)
 
     private var lastDemuxerBytes: Int64 = 0
-    private var lastBridgeBytes: Int64 = 0
     private var lastFramesEnqueued: Int = 0
 
     /// AE#514: both bitrate fields, metered over what the playhead crossed. Readable so a test can pin
     /// that the tick feeds it, not only that the meter is right.
     private(set) var playedMeter = PlayedBitrateMeter()
+
+    /// `audioBridgeBitrateMbps`, metered the same way over the bridge's encoded output. A rate taken off
+    /// the bridge's byte counter was the encoder's pace instead: many times the track's rate while the
+    /// producer read ahead, and 0 while it was parked or a seek replayed segments it had already cut.
+    private(set) var bridgeMeter = PlayedBitrateMeter(tracks: [.bridgedAudio])
 
     /// The ledger the meter was last advanced against. A different one is a different session, whose
     /// playhead and bytes have nothing to do with the old meter's.
@@ -153,12 +156,11 @@ final class LiveTelemetrySampler {
         stop()
         byteWindow.reset()
         frameWindow.reset()
-        bridgeByteWindow.reset()
         // Seed from CURRENT counters: a zero seed pushes all pre-start prefetch bytes into tick 1, inflating instant bitrate for ~10 s.
         lastDemuxerBytes = engine?.demuxerBytesFetched ?? 0
-        lastBridgeBytes = engine?.audioBridgeOutputBytesLifetime ?? 0
         lastFramesEnqueued = 0
         playedMeter = PlayedBitrateMeter()
+        bridgeMeter = PlayedBitrateMeter(tracks: [.bridgedAudio])
         meterLedger = nil
         lastTickTime = nil
         lagLastClock = nil
@@ -271,19 +273,6 @@ final class LiveTelemetrySampler {
             activeSeconds: byteWindow.activeCount,
             samples: byteWindow.count)
 
-        // Live audio-bridge output bitrate from the bridge's cumulative encoded-byte counter. 0 on the
-        // stream-copy / AVPlayer-native / video-only paths (no bridge), which surfaces as nil.
-        let bridgeBytes = engine.audioBridgeOutputBytesLifetime
-        let bridgeBytesThisTick = max(0, bridgeBytes - lastBridgeBytes)
-        lastBridgeBytes = bridgeBytes
-        bridgeByteWindow.push(bridgeBytesThisTick)
-        let audioBridgeBitrateMbps: Double?
-        if bridgeBytes > 0, bridgeByteWindow.count >= 2 {
-            audioBridgeBitrateMbps = Double(bridgeByteWindow.sum) * 8.0 / Double(bridgeByteWindow.count) / 1_000_000.0
-        } else {
-            audioBridgeBitrateMbps = nil
-        }
-
         // Per-path: FPS, dropped frames, network throughput, A/V sync gap
         let observedFps: Double?
         let droppedFrameCount: Int?
@@ -387,25 +376,31 @@ final class LiveTelemetrySampler {
             accumulatedFrameDelaySeconds = nil
         }
 
-        // AE#514: the bitrate fields are the media the playhead crossed, never the transfer.
+        // AE#514: the bitrate fields are the media the playhead crossed, never the transfer. The audio
+        // bridge's rate is its encoded output the playhead crossed. 0 bridge bytes means no bridge (stream
+        // copy, AVPlayer-native audio, video only), which surfaces as nil.
         var instantBitrateMbps: Double?
         var averageBitrateMbps: Double?
+        var audioBridgeBitrateMbps: Double?
         if let ledger = engine.playedMediaLedger {
             let identity = ObjectIdentifier(ledger)
             if meterLedger != identity {
                 meterLedger = identity
                 playedMeter = PlayedBitrateMeter()
+                bridgeMeter = PlayedBitrateMeter(tracks: [.bridgedAudio])
             }
-            playedMeter.advance(
-                to: Self.ledgerPlayhead(
-                    backend: engine.playbackBackend,
-                    nativeClock: nativeReadings?.currentTimeSeconds,
-                    playlistShift: engine.playlistShiftSeconds,
-                    softwareSourceClock: engine.softwareHost?.sourceClockSeconds),
-                wallSeconds: wallSeconds,
-                ledger: ledger)
+            let playhead = Self.ledgerPlayhead(
+                backend: engine.playbackBackend,
+                nativeClock: nativeReadings?.currentTimeSeconds,
+                playlistShift: engine.playlistShiftSeconds,
+                softwareSourceClock: engine.softwareHost?.sourceClockSeconds)
+            playedMeter.advance(to: playhead, wallSeconds: wallSeconds, ledger: ledger)
+            bridgeMeter.advance(to: playhead, wallSeconds: wallSeconds, ledger: ledger)
             instantBitrateMbps = playedMeter.instantMbps
             averageBitrateMbps = playedMeter.averageMbps
+            if engine.audioBridgeOutputBytesLifetime > 0 {
+                audioBridgeBitrateMbps = bridgeMeter.instantMbps
+            }
         }
 
         // Remote-HLS bypass: no demuxer, so both rates are what the playing variant declares.
