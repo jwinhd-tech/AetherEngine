@@ -1019,7 +1019,7 @@ public final class AetherEngine: ObservableObject {
             return engineOwned(applied: softwareHost?.audioShapingApplied, delivery: softwareHost?.audioDelivery)
         case .audio:
             if audioAVPlayerActive { return false }
-            return audioHost.flatMap { $0.audioShaping.isActive ? true : nil }
+            return audioHost.flatMap { $0.audioShapingApplied ? true : nil }
         }
     }
 
