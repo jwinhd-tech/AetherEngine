@@ -23,6 +23,9 @@ extension SoftwarePlaybackHost {
             EngineLog.emit("[SWHost] audio: DTS:X rendering is off for this load (rendersDTSXObjectAudio false)",
                            category: .swPlayback)
         }
+        // The session's shaping as it applies to this stream (the matrix surround decode only for a
+        // stream the host listed). Shadows the property for the rest of the choice.
+        let audioShaping = self.audioShaping.resolved(forStream: streamIndex)
         let shapes = audioShaping.isActive(forSourceChannels: par.pointee.ch_layout.nb_channels)
         func pcm() throws -> (producer: any SoftwareAudioProducing, route: SoftwareAtmosRoute) {
             let decoder = AudioDecoder()

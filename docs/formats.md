@@ -817,7 +817,7 @@ AVPlayer ends a muxed HLS item the moment its audio runs out, however much video
 
 ### Audio shaping
 
-`LoadOptions.audioShaping` / `setAudioShaping(_:)` (AE#923) shape the decoded PCM before it is re-encoded (loopback) or rendered (software host, FFmpeg audio-only host). Six settings, in any combination:
+`LoadOptions.audioShaping` / `setAudioShaping(_:)` (AE#923) shape the decoded PCM before it is re-encoded (loopback) or rendered (software host, FFmpeg audio-only host). Seven settings, in any combination:
 
 | Setting | Field | What it does |
 | --- | --- | --- |
@@ -827,6 +827,7 @@ AVPlayer ends a muxed HLS item the moment its audio runs out, however much video
 | Loudness target | `loudnessTargetLUFS` | Raises a quiet source to a programme loudness (AE#1036) |
 | LFE in the fold | `lfeMixDB` | Keeps the LFE when the cap folds it away (AE#1044) |
 | Binaural | `binaural` | Renders surround and heights to stereo for headphones |
+| Matrix surround decode | `matrixSurroundStreams` | Decodes the listed Dolby Stereo / Dolby Surround tracks into 5.1 |
 
 **Channel cap (`maxChannels`).** The source is folded to at most that many channels with libswresample's own downmix (centre and surrounds at -3 dB, LFE dropped), the same fold the route would otherwise make. A cap decides the bridge encoder as a source with that many channels would, so a 5.1 source capped to stereo is FLAC, not stereo E-AC-3. A source is never upmixed.
 
@@ -913,6 +914,44 @@ The render delays the audio by 5 samples (0.1 ms), far below anything lip sync s
 **Together with the other settings.** Binaural takes the channel cap's place. The source is not folded, it is rendered. The dialogue lift raises the centre in the bed before the render, night mode and the loudness target act on the stereo result. A `maxChannels` of 1 wins and gives mono.
 
 **Bluetooth.** Apple platforms send Bluetooth audio as AAC (or SBC), whatever the headphones support. Binaural is stereo, so that costs it nothing a plain fold would not lose too.
+
+### Matrix surround decode
+
+`AudioShaping(matrixSurroundStreams:)` decodes a matrixed stereo track back into the four channels it was mixed in. Dolby Stereo, Dolby Surround and Ultra Stereo fold left, centre, right and one surround into two channels (Lt/Rt). An AV receiver unfolds them with a Pro Logic decoder; a soundbar or a player that only has PCM plays them as plain stereo.
+
+**Which tracks.** The host lists them by container stream index (`TrackInfo.id`). The engine does not guess: most stereo tracks are not matrixed, and only the host knows the track's title, the film's year or what the viewer asked for.
+
+- A listed track is decoded while it plays and only if it is stereo.
+- A `maxChannels` cap below 6 or `binaural` leaves it as stereo.
+- An unlisted track plays as before. A list on its own does not move any other track onto the bridge.
+
+**What comes out.** 5.1, the way a Dolby Stereo cinema processor plays the four channels:
+
+| Output | Content |
+| --- | --- |
+| Front left, right, centre | The decoded left, right and centre |
+| Surround pair | The one surround, 15 ms late (`MatrixSurroundDecoder.surroundDelaySeconds`), -3 dB in each |
+| LFE | Silent: 35 mm Dolby Stereo has none, the bass stays in the mains |
+
+On the loopback the 5.1 leaves through the bridge like any shaped source: FLAC in `.lossless`, E-AC-3 in `.surroundCompat`. On the software host the renderer asks the route for 6 channels, so tvOS does not fold the decode back to stereo.
+
+**How it decodes (`MatrixSurroundDecoder`).** Per STFT bin, not as one wideband steer like Pro Logic:
+
+- The smoothed covariance of Lt and Rt is split into its principal component and the one orthogonal to it. Where they point on the left-centre-right-surround circle comes from the left/right balance and the in-phase/out-of-phase balance, the encoder's own geometry.
+- The principal component is panned between its two neighbouring outputs at constant power, corrected for the matrix's gain there, so a sound panned between two speakers comes back at its level.
+- The second component is steered the opposite way only as far as a long-term confidence says it is a second source (dialogue with surround ambience) and not a diffuse field. What is not steered goes to all four at equal power.
+- The surround keeps the encoder's 100 Hz to 7 kHz band (`surroundBandHz`). Outside it, what was steered to the surround goes back to left and right as it sat in Lt/Rt.
+
+The window is 2048 points at 48 kHz (4096 at 96 kHz, 8192 above 100 kHz), so about 43 ms at any rate, with 75% overlap.
+
+**Timing.** The STFT delays its content by three quarters of its window (1536 samples at 48 kHz). The decoder drops that priming and carries the timestamps itself, as `AudioShapingGraph` does: output sample k is input sample k. A drain pushes the held tail out; a seek resets the decoder.
+
+**Measured** (2026-12-07, synthetic Lt/Rt at 48 kHz, see [measurements › Matrix surround decode](measurements.md#matrix-surround-decode-2026-12-07)):
+
+- Left, centre, right or surround alone comes back at its level with more than 60 dB of isolation.
+- A source panned 45 degrees between two outputs comes back within 0.2 dB of its total.
+- A centred click comes out of the centre on its own sample.
+- About 3% of one core at 48 kHz on a 2.1 GHz Xeon. The FFT is plain Swift, the same code on every platform.
 
 ### Audio a build has no decoder for
 

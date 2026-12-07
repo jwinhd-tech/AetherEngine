@@ -13,7 +13,8 @@ import Foundation
 ///
 /// The channel work is a remix matrix handed to libswresample (`AudioShapingMatrix`); the stereo
 /// dialogue lift and the dynamics are libavfilter's `dialoguenhance`, `acompressor` and `alimiter`
-/// (`AudioShapingGraph`).
+/// (`AudioShapingGraph`). The matrix surround decode (`matrixSurroundStreams`) is
+/// `MatrixSurroundDecoder`, between the two.
 public struct AudioShaping: Sendable, Equatable, Hashable {
 
     /// Upper bound on the channels the session outputs; nil keeps the source's (today's behaviour).
@@ -59,15 +60,35 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
     /// binaural. Any other shaping field active next to it does, as before.
     public var binaural: Bool
 
+    /// Container stream indices (`TrackInfo.id`) of stereo tracks that carry a 4:2 matrix: left,
+    /// centre, right and one surround folded into two channels by Dolby Stereo, Dolby Surround or
+    /// Ultra Stereo (Lt/Rt). While one of them plays, it is decoded back into those four channels
+    /// (`MatrixSurroundDecoder`) and leaves as 5.1: left, right and centre, the surround 15 ms late
+    /// at -3 dB in each rear, the LFE silent. Empty (the default) decodes nothing.
+    ///
+    /// The engine does not judge whether a track is matrixed; the host lists the ones it knows are
+    /// (from the track's title, the film's year, a user's switch). A listed track that is not stereo,
+    /// or a session with a `maxChannels` cap below 6 or `binaural`, plays as it would unlisted.
+    public var matrixSurroundStreams: Set<Int>
+
+    /// Set by `resolved(forStream:)` on the copy a pipeline builds for one source: whether that
+    /// source is on the host's list. The host-facing value never sets it.
+    var decodesMatrix = false
+
     public init(maxChannels: Int? = nil, dialogueGainDB: Double = 0, compressor: Compressor? = nil,
-                loudnessTargetLUFS: Double? = nil, lfeMixDB: Double? = nil, binaural: Bool = false) {
+                loudnessTargetLUFS: Double? = nil, lfeMixDB: Double? = nil, binaural: Bool = false,
+                matrixSurroundStreams: Set<Int> = []) {
         self.maxChannels = maxChannels
         self.dialogueGainDB = dialogueGainDB
         self.compressor = compressor
         self.loudnessTargetLUFS = loudnessTargetLUFS
         self.lfeMixDB = lfeMixDB
         self.binaural = binaural
+        self.matrixSurroundStreams = matrixSurroundStreams
     }
+
+    /// The channel count a matrix-decoded stereo source leaves with (5.1).
+    static let matrixDecodedChannels: Int32 = 6
 
     /// The LFE levels the engine takes. +10 dB is the cinema LFE playback gain, nobody needs more.
     public static let lfeMixRange: ClosedRange<Double> = -20 ... 10
@@ -137,43 +158,73 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
     /// The value with every field brought into range. What the engine stores and applies, so a host
     /// reading `AetherEngine.audioShaping` back sees what is in force rather than what it typed.
     public var clamped: AudioShaping {
-        AudioShaping(maxChannels: maxChannels.map { min(max($0, 1), 8) },
+        var c = AudioShaping(maxChannels: maxChannels.map { min(max($0, 1), 8) },
                      dialogueGainDB: Compressor.clamp(dialogueGainDB, 0, Self.maxDialogueGainDB, fallback: 0),
                      compressor: compressor?.clamped,
                      loudnessTargetLUFS: loudnessTargetLUFS.flatMap { t in
                          t.isFinite ? min(max(t, Self.loudnessTargetRange.lowerBound), Self.loudnessTargetRange.upperBound) : nil },
                      lfeMixDB: lfeMixDB.flatMap { db in
                          db.isFinite ? min(max(db, Self.lfeMixRange.lowerBound), Self.lfeMixRange.upperBound) : nil },
-                     binaural: binaural)
+                     binaural: binaural,
+                     matrixSurroundStreams: matrixSurroundStreams.filter { $0 >= 0 })
+        c.decodesMatrix = decodesMatrix
+        return c
     }
 
     /// Whether this value asks for anything at all. An inactive value leaves every route as it was.
     /// A cap of 8 is no cap: nothing the engine carries has more.
     public var isActive: Bool {
+        shapesBeyondMatrix || !clamped.matrixSurroundStreams.isEmpty
+    }
+
+    /// Whether anything but the matrix surround list is asked for.
+    var shapesBeyondMatrix: Bool {
         let c = clamped
         return (c.maxChannels ?? 8) < 8 || c.dialogueGainDB > 0 || c.compressor != nil || c.loudnessTargetLUFS != nil
             || c.binaural
     }
 
+    /// This value as the pipeline for the source at container stream `index` applies it: the matrix
+    /// surround decode is on when the host listed that stream. Every pipeline resolves the session's
+    /// value before asking `isActive(forSourceChannels:)`; an unresolved value never decodes a matrix.
+    func resolved(forStream index: Int32?) -> AudioShaping {
+        var copy = self
+        copy.decodesMatrix = index.map { $0 >= 0 && matrixSurroundStreams.contains(Int($0)) } ?? false
+        return copy
+    }
+
+    /// Whether a source of `sourceChannels` gets the matrix surround decode: listed, stereo, and no
+    /// cap below 5.1 or binaural asking for fewer channels than the decode makes.
+    func decodesMatrix(forSourceChannels sourceChannels: Int32) -> Bool {
+        let c = clamped
+        return c.decodesMatrix && sourceChannels == 2 && (c.maxChannels ?? 8) >= Int(Self.matrixDecodedChannels)
+            && !c.binaural
+    }
+
     /// Whether this value changes anything for a source of `sourceChannels` channels (0 when not
     /// known yet). Binaural alone renders nothing for mono or stereo, so such a track keeps its
-    /// stream copy instead of a decode, a limiter and a FLAC encode that would change nothing.
+    /// stream copy instead of a decode, a limiter and a FLAC encode that would change nothing. A
+    /// matrix surround list alone changes nothing for a source it does not decode.
     func isActive(forSourceChannels sourceChannels: Int32) -> Bool {
-        guard isActive else { return false }
+        if decodesMatrix(forSourceChannels: sourceChannels) { return true }
+        guard shapesBeyondMatrix else { return false }
         return !(isBinauralOnly && sourceChannels > 0 && sourceChannels <= 2)
     }
 
     /// Whether binaural is the only thing asked for, so the object render may stay and render its
-    /// bed binaurally instead of giving way to the channel bridge.
+    /// bed binaurally instead of giving way to the channel bridge. A matrix surround list does not
+    /// count: it never applies to the multichannel tracks this is about.
     var isBinauralOnly: Bool {
         var rest = clamped
         guard rest.binaural else { return false }
         rest.binaural = false
-        return !rest.isActive
+        return !rest.shapesBeyondMatrix
     }
 
-    /// The channel count a source of `sourceChannels` is shaped into. Never above the source.
+    /// The channel count a source of `sourceChannels` is shaped into. Never above the source, except
+    /// that a matrix-decoded stereo source becomes 5.1.
     func outputChannels(forSource sourceChannels: Int32) -> Int32 {
+        if decodesMatrix(forSourceChannels: sourceChannels) { return Self.matrixDecodedChannels }
         let c = clamped
         let capped = c.maxChannels.map { min(sourceChannels, Int32($0)) } ?? sourceChannels
         return c.binaural && capped > 2 ? 2 : capped
@@ -203,6 +254,11 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
         if let t = c.loudnessTargetLUFS { parts.append(String(format: "loudness %.0f LUFS", t)) }
         if let l = c.lfeMixDB { parts.append(String(format: "LFE %+.1f dB", l)) }
         if c.binaural { parts.append("binaural") }
+        if c.decodesMatrix {
+            parts.append("matrix surround decode")
+        } else if !c.matrixSurroundStreams.isEmpty {
+            parts.append("matrix surround streams " + c.matrixSurroundStreams.sorted().map(String.init).joined(separator: ","))
+        }
         return parts.isEmpty ? "off" : parts.joined(separator: ", ")
     }
 }
@@ -220,6 +276,8 @@ public enum AudioShapingState: String, Sendable, Equatable, CaseIterable {
 
     static func derive(shaping: AudioShaping, pipelineApplies: Bool?) -> AudioShapingState {
         guard shaping.isActive, let pipelineApplies else { return .off }
-        return pipelineApplies ? .applied : .unavailable
+        if pipelineApplies { return .applied }
+        // A matrix surround list alone asks nothing of a track that is not on it.
+        return shaping.shapesBeyondMatrix ? .unavailable : .off
     }
 }

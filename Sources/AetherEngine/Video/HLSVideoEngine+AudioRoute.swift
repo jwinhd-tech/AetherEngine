@@ -229,6 +229,9 @@ extension HLSVideoEngine {
             )
         }
         let forcedDrop = forcedForTesting || knownUndecodable
+        // The session's shaping as it applies to this stream: the matrix surround decode only for a
+        // stream the host listed. Shadows the property for the rest of the cascade.
+        let audioShaping = self.audioShaping.resolved(forStream: sourceAudioStream != nil ? sourceAudioStreamIndex : nil)
         // AE#923: shaping needs PCM, so it takes the session past stream copy and object rendering.
         let shapes = audioShaping.isActive(
             forSourceChannels: sourceAudioStream?.pointee.codecpar.pointee.ch_layout.nb_channels ?? 0)

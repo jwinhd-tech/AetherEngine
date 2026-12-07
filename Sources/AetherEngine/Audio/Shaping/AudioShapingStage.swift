@@ -18,6 +18,11 @@ import AetherLibswresample
 /// `BinauralRenderer` turns it into the stereo the graph and the output carry. It needs the graph,
 /// whose float input it feeds: without one the resampler folds to stereo as it always did.
 ///
+/// The matrix surround decode (`AudioShaping.matrixSurroundStreams`) sits in the same place the other
+/// way round: the resampler writes the source's stereo, `MatrixSurroundDecoder` turns it into the 5.1
+/// the graph and the output carry, and its own latency never reaches the timeline. It needs the graph
+/// too: without one the resampler maps the stereo onto the front pair of the 5.1.
+///
 /// Not thread safe: the owner serialises every call under its own lock, as for the graph.
 final class AudioShapingStage {
 
@@ -33,6 +38,8 @@ final class AudioShapingStage {
     private var rendererLayout = AVChannelLayout()
     private var rendered: [Float] = []
     private var mismatchLogged = false
+    /// The matrix surround decoder for a listed stereo source going out as 5.1; nil otherwise.
+    private(set) var matrixDecoder: MatrixSurroundDecoder?
 
     init(shaping: AudioShaping, outputFormat: AVSampleFormat) {
         self.shaping = shaping.clamped
@@ -53,6 +60,12 @@ final class AudioShapingStage {
     /// refused the bed means a plain fold. Call it after `configure`, which builds the renderer.
     func resamplerLayout(source: UnsafePointer<AVChannelLayout>, output: UnsafePointer<AVChannelLayout>,
                          into layout: inout AVChannelLayout) {
+        if let decoder = matrixDecoder, Self.decodesMatrix(shaping: shaping, source: source, output: output),
+           Self.matrixLayout(for: output) == decoder.layout {
+            av_channel_layout_uninit(&layout)
+            av_channel_layout_default(&layout, 2)
+            return
+        }
         wantedBed(source: source, output: output, into: &layout)
         guard renderer != nil, av_channel_layout_compare(&layout, &rendererLayout) == 0 else {
             av_channel_layout_uninit(&layout)
@@ -115,6 +128,76 @@ final class AudioShapingStage {
                        ?? "the spatial mixer refused the bed, folding to stereo instead"), category: .session)
     }
 
+    /// Whether a source goes through the matrix surround decode into this output: listed and stereo
+    /// (`AudioShaping.decodesMatrix`), into the 5.1 the owner sized for it.
+    static func decodesMatrix(shaping: AudioShaping, source: UnsafePointer<AVChannelLayout>,
+                              output: UnsafePointer<AVChannelLayout>) -> Bool {
+        shaping.decodesMatrix(forSourceChannels: source.pointee.nb_channels)
+            && output.pointee.nb_channels == AudioShaping.matrixDecodedChannels
+    }
+
+    /// Where the decoder's channels sit in `output`: its front left, right and centre, LFE, and the
+    /// side pair or else the back pair. nil when the layout lacks one of them.
+    static func matrixLayout(for output: UnsafePointer<AVChannelLayout>) -> MatrixSurroundDecoder.Layout? {
+        var resolved = AVChannelLayout()
+        defer { av_channel_layout_uninit(&resolved) }
+        if output.pointee.order == AV_CHANNEL_ORDER_UNSPEC {
+            av_channel_layout_default(&resolved, output.pointee.nb_channels)
+        } else {
+            av_channel_layout_copy(&resolved, output)
+        }
+        func index(_ channel: AVChannel) -> Int? {
+            let i = av_channel_layout_index_from_channel(&resolved, channel)
+            return i >= 0 ? Int(i) : nil
+        }
+        guard let l = index(AV_CHAN_FRONT_LEFT), let r = index(AV_CHAN_FRONT_RIGHT),
+              let c = index(AV_CHAN_FRONT_CENTER) else { return nil }
+        let pair: (Int, Int)
+        if let sl = index(AV_CHAN_SIDE_LEFT), let sr = index(AV_CHAN_SIDE_RIGHT) {
+            pair = (sl, sr)
+        } else if let bl = index(AV_CHAN_BACK_LEFT), let br = index(AV_CHAN_BACK_RIGHT) {
+            pair = (bl, br)
+        } else {
+            return nil
+        }
+        let layout = MatrixSurroundDecoder.Layout(channels: Int(resolved.nb_channels), left: l, right: r, centre: c,
+                                                  lfe: index(AV_CHAN_LOW_FREQUENCY),
+                                                  surroundLeft: pair.0, surroundRight: pair.1)
+        return layout.isValid ? layout : nil
+    }
+
+    /// Builds, keeps or drops the matrix decoder so it matches the source and output now configured.
+    /// A decoder a format change drained takes input again from here.
+    private func syncMatrixDecoder(sampleRate rate: Int32, source: UnsafePointer<AVChannelLayout>,
+                                   output: UnsafePointer<AVChannelLayout>) {
+        guard graph != nil, Self.decodesMatrix(shaping: shaping, source: source, output: output),
+              let layout = Self.matrixLayout(for: output) else {
+            if matrixDecoder != nil {
+                matrixDecoder = nil
+                EngineLog.emit("[AudioShaping] matrix surround decode off for this source", category: .session)
+            }
+            return
+        }
+        if let current = matrixDecoder, current.sampleRate == Int(rate), current.layout == layout {
+            if current.hasEnded { current.reset() }
+            return
+        }
+        matrixDecoder = MatrixSurroundDecoder(sampleRate: Int(rate), layout: layout)
+        EngineLog.emit("[AudioShaping] matrix surround decode: 2ch Lt/Rt -> L/C/R + surround as "
+                       + "\(layout.channels)ch at \(rate) Hz"
+                       + (matrixDecoder.map { ", \($0.latency) samples of STFT latency taken back out" }
+                          ?? ", the decoder refused the rate; the stereo plays on the front pair"),
+                       category: .session)
+    }
+
+    /// The decoder's held samples into `graph`, for a drain: what is in its overlap-add belongs to
+    /// the format it was built for.
+    private func drainMatrixDecoder(into graph: AudioShapingGraph, emit: Emit) {
+        matrixDecoder?.drain { out, count, pts in
+            graph.process(out, frames: count, pts: pts, emit: emit)
+        }
+    }
+
     /// The loudness target's gain in force, in dB; nil without a target or a graph.
     var loudnessGainDB: Double? { graph?.loudnessGainDB }
 
@@ -143,6 +226,7 @@ final class AudioShapingStage {
     func drainIfRebuilding(sampleRate newRate: Int32, outputLayout newLayout: UnsafePointer<AVChannelLayout>,
                            sourceLayout: UnsafePointer<AVChannelLayout>, emit: Emit) {
         guard rebuildNeeded(sampleRate: newRate, outputLayout: newLayout, sourceLayout: sourceLayout) else { return }
+        if let graph { drainMatrixDecoder(into: graph, emit: emit) }
         graph?.drain(emit: emit)
     }
 
@@ -156,7 +240,10 @@ final class AudioShapingStage {
     @discardableResult
     func configure(sampleRate newRate: Int32, outputLayout newLayout: UnsafePointer<AVChannelLayout>,
                    sourceLayout: UnsafePointer<AVChannelLayout>, emit: Emit?) -> Bool {
-        defer { syncRenderer(sampleRate: sampleRate, source: sourceLayout, output: &outputLayout) }
+        defer {
+            syncRenderer(sampleRate: sampleRate, source: sourceLayout, output: &outputLayout)
+            syncMatrixDecoder(sampleRate: sampleRate, source: sourceLayout, output: &outputLayout)
+        }
         if let old = graph {
             guard rebuildNeeded(sampleRate: newRate, outputLayout: newLayout, sourceLayout: sourceLayout) else { return true }
             old.normalizer?.rebind(sampleRate: newRate, layout: newLayout)
@@ -170,7 +257,10 @@ final class AudioShapingStage {
                                category: .session)
                 return graph != nil
             }
-            if let emit { old.drain(emit: emit) }
+            if let emit {
+                drainMatrixDecoder(into: old, emit: emit)
+                old.drain(emit: emit)
+            }
             graph = next
         } else {
             graph = AudioShapingGraph(shaping: shaping, sampleRate: newRate, layout: newLayout,
@@ -186,6 +276,12 @@ final class AudioShapingStage {
     /// `channels` is the width of `samples`: the bed `resamplerLayout` asked for, or the output's.
     func process(_ samples: UnsafePointer<Float>, frames: Int, channels: Int, pts: Int64?, emit: Emit) {
         guard let graph else { return }
+        if let decoder = matrixDecoder, channels == 2, Int(outputLayout.nb_channels) == decoder.layout.channels {
+            decoder.process(samples, frames: frames, pts: pts) { out, count, decodedPTS in
+                graph.process(out, frames: count, pts: decodedPTS, emit: emit)
+            }
+            return
+        }
         guard let renderer, channels == renderer.inputChannels, channels != Int(outputLayout.nb_channels) else {
             if channels != Int(outputLayout.nb_channels) {
                 if !mismatchLogged {
@@ -205,10 +301,14 @@ final class AudioShapingStage {
         }
     }
 
-    func drain(emit: Emit) { graph?.drain(emit: emit) }
+    func drain(emit: Emit) {
+        if let graph { drainMatrixDecoder(into: graph, emit: emit) }
+        graph?.drain(emit: emit)
+    }
 
     func reset() {
         graph?.reset()
         renderer?.reset()
+        matrixDecoder?.reset()
     }
 }

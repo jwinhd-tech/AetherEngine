@@ -610,7 +610,8 @@ final class SoftwarePlaybackHost {
         audioTimeBaseSeconds = timeBaseSeconds
         audioRoute = made.route
         audioRouteTakesAtmosActivator = made.route.takesAtmosOutputActivator
-        audioShapingApplied = audioShaping.isActive(forSourceChannels: stream.pointee.codecpar.pointee.ch_layout.nb_channels)
+        audioShapingApplied = audioShaping.resolved(forStream: index)
+            .isActive(forSourceChannels: stream.pointee.codecpar.pointee.ch_layout.nb_channels)
             && made.route.carriesShaping
         selection.replace(streamIndex: index, decoder: made.producer, timeBaseSeconds: timeBaseSeconds)
         outgoing?.close()
@@ -1709,7 +1710,8 @@ final class SoftwarePlaybackHost {
                 // A stop() can land on the suspension above, as on the ones below.
                 guard !stopRequested else { made.producer.close(); return }
                 self.audioDecoder = made.producer
-                self.audioShapingApplied = audioShaping.isActive(forSourceChannels: acp.pointee.ch_layout.nb_channels)
+                self.audioShapingApplied = audioShaping.resolved(forStream: resolvedAudioIdx)
+                    .isActive(forSourceChannels: acp.pointee.ch_layout.nb_channels)
                     && made.route.carriesShaping
                 self.audioRoute = made.route
                 self.audioRouteTakesAtmosActivator = made.route.takesAtmosOutputActivator

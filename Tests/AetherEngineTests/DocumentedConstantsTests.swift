@@ -477,6 +477,24 @@ final class DocumentedConstantsTests: XCTestCase {
         assertDocumented("Two channels or fewer have no surround to carry", docs)
     }
 
+    // MARK: - Matrix surround decode
+
+    /// docs/formats.md states the surround's delay and band and the STFT latency the decoder takes
+    /// back out, which is what a host budgets against when it lines the decode up with picture.
+    func testMatrixSurroundDecodeNumbersMatchDocumentation() throws {
+        let docs = try documentation()
+        XCTAssertEqual(MatrixSurroundDecoder.surroundDelaySeconds, 0.015)
+        XCTAssertEqual(MatrixSurroundDecoder.surroundBandHz, 100 ... 7000)
+        XCTAssertEqual(MatrixSurroundDecoder(sampleRate: 48_000)?.latency, 1536)
+        XCTAssertEqual(MatrixSurroundDecoder.fftSize(sampleRate: 48_000), 2048)
+        XCTAssertEqual(MatrixSurroundDecoder.fftSize(sampleRate: 96_000), 4096)
+        XCTAssertEqual(MatrixSurroundDecoder.fftSize(sampleRate: 192_000), 8192)
+        assertDocumented("The one surround, 15 ms late", docs)
+        assertDocumented("100 Hz to 7 kHz band", docs)
+        assertDocumented("(1536 samples at 48 kHz)", docs)
+        assertDocumented("2048 points at 48 kHz (4096 at 96 kHz, 8192 above 100 kHz)", docs)
+    }
+
     // MARK: - The Atmos rendition's CHANNELS value
 
     /// docs/formats.md and docs/source-map.md both print the CHANNELS value a stream-copied

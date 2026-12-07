@@ -870,6 +870,15 @@ There is no other tick budget (#941 round 3). Ticks once ran on wall time and ex
 
 **The landing after a seek.** A hole behind the playhead has a third face: the landing itself. The gate that reconstructs the active line at a seek target seeds it from the newest set decoded behind the playhead, and that set is the active line only if nothing on its stream happened in between. The store's silence is read as that proof, and over a stretch nobody read, it proves nothing. A run re-aimed just after it harvested a set leaves that set's own clear on the far side of the skipped ground. The set then decodes at the landing looking unclosed and publishes over the new scene, ending at the next stored packet, which is the far side of the authored silence rather than its own successor (report: a two-second sound-effect caption standing ten seconds over the wrong scene, on both an Apple TV 4K and a Mac).
 
+### Matrix surround decode (2026-12-07)
+
+`MatrixSurroundDecoder` is a streaming Swift port of a Python decoder that had already decoded a full film's optical track. Both were run on the same input and compared sample by sample.
+
+- **Port against the model.** Synthetic Lt/Rt at 48 kHz (each channel alone, centre with surround at -6 dB, all four, correlated noise, silence), 42 s, fed in chunks of 1 to 7, up to 3,000 and up to 40,000 frames: the outputs differ by -114 dB relative to the signal, sample-aligned, every input sample out once with its own pts. 44.1, 96 and 192 kHz (windows 2048, 4096, 8192): -114, -111, -107 dB.
+- **Isolation (the model's numbers).** Each channel alone comes back at 0.0 dB with 99 dB or more of isolation. Pans at 30 and 45 degrees come back within 0.1 dB of their total. Centre dialogue under room tone 10 and 20 dB down leaks into left and right at -30 and -39 dB. Centre with surround at -6 dB leaks the surround into left and right at -13.9 dB (a Pro Logic I decoder leaks about -3 dB). A diffuse field comes back at -0.2 dB.
+- **A film's matrixed track** (Basic Instinct, FLAC 2.0 24-bit, three 30 s windows): port against model -121, -113 and -104 dB. The share of the decoded energy in the surround was 19% in a scored scene and 4% and 0% in two dialogue scenes, where the centre carried 85% and 98%.
+- **Cost.** 25 to 34 times real time on one core of a 2.1 GHz Xeon at 48 kHz, so about 3%; 7 times at 192 kHz. Under callgrind 39% of the instructions are the FFT (three 2048-point complex transforms per 512-sample hop) and most of the rest the per-bin steering. The FFT is plain Swift rather than vDSP so the code that was measured is the code that ships.
+
 ## Host API
 
 Measurements and API history behind [api.md](api.md).

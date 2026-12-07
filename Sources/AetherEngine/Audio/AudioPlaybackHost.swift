@@ -177,7 +177,7 @@ final class AudioPlaybackHost {
         )
 
         let aDec = AudioDecoder()
-        aDec.shaping = audioShaping
+        aDec.shaping = audioShaping.resolved(forStream: resolvedAudioIdx)
         aDec.normalizationGainDB = normalizationGainDB
         try aDec.open(stream: aStream)
         self.audioDecoder = aDec

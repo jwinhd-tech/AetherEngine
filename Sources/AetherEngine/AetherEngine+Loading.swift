@@ -2079,6 +2079,12 @@ extension AetherEngine {
     func ownSourceChannels(audioSourceStreamIndex: Int32? = nil) -> Int? {
         let lookupIndex = audioSourceStreamIndex.flatMap { Int(exactly: $0) } ?? activeAudioTrackIndex
         if let index = lookupIndex, let track = audioTracks.first(where: { $0.id == index }), track.channels > 0 {
+            // A listed stereo track leaves the matrix surround decode as 5.1, and the route has to be
+            // negotiated for that, or tvOS folds the decode back down to the stereo it came from.
+            let shaping = loadedOptions.audioShaping.resolved(forStream: Int32(clamping: index))
+            if shaping.decodesMatrix(forSourceChannels: Int32(clamping: track.channels)) {
+                return Int(AudioShaping.matrixDecodedChannels)
+            }
             return track.channels
         }
         return nil

@@ -10,6 +10,15 @@ the public-API contract.
 
 ## [Unreleased]
 
+### Added
+
+- **Matrixed stereo can play as 5.1 (`AudioShaping.matrixSurroundStreams`).** Dolby Stereo, Dolby
+  Surround and Ultra Stereo tracks carry left, centre, right and a surround folded into two channels.
+  Without an AV receiver's Pro Logic decoder they played as plain stereo, the centre and surround only
+  implied. A host can now list such tracks; a listed stereo track is decoded per STFT bin back into the
+  four channels and leaves as 5.1, the surround 15 ms late at -3 dB in each rear, the LFE silent. The
+  decoder is `MatrixSurroundDecoder`. An unlisted track plays as before.
+
 ### Fixed
 
 - **The bitrate fields keep reading after a skip back (AE#514).** The played-media ledger dropped every
