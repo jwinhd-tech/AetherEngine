@@ -495,6 +495,20 @@ final class DocumentedConstantsTests: XCTestCase {
         assertDocumented("2048 points at 48 kHz (4096 at 96 kHz, 8192 above 100 kHz)", docs)
     }
 
+    // MARK: - 70mm six-track fold
+
+    /// docs/formats.md and docs/measurements.md state the fold's trim and pan, which set how loud a
+    /// folded film plays and how often the limiter touches it.
+    func testSixTrackFoldNumbersMatchDocumentation() throws {
+        let docs = try documentation()
+        XCTAssertEqual(AudioShaping.sixTrackFoldTrimDB, -6)
+        XCTAssertEqual(SixTrackFold.panGain, 0.5.squareRoot())
+        XCTAssertEqual(RendererOutputWidth.widenedToFivePointOne, 3 ... 5)
+        assertDocumented("Everything is lowered by 6 dB (`AudioShaping.sixTrackFoldTrimDB`)", docs)
+        assertDocumented("Left, plus the left-centre at -3 dB", docs)
+        assertDocumented("**Three to five channels leave as 5.1** (`RendererOutputWidth`)", docs)
+    }
+
     // MARK: - The Atmos rendition's CHANNELS value
 
     /// docs/formats.md and docs/source-map.md both print the CHANNELS value a stream-copied

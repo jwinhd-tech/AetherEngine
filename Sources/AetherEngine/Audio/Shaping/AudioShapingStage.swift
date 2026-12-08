@@ -18,6 +18,9 @@ import AetherLibswresample
 /// `BinauralRenderer` turns it into the stereo the graph and the output carry. It needs the graph,
 /// whose float input it feeds: without one the resampler folds to stereo as it always did.
 ///
+/// The six-track fold (`AudioShaping.sixTrackFoldStreams`) is only a matrix: `applyMatrix` hands
+/// `SixTrackFold`'s coefficients to the resampler, and the graph after it is the usual one.
+///
 /// The matrix surround decode (`AudioShaping.matrixSurroundStreams`) sits in the same place the other
 /// way round: the resampler writes the source's stereo, `MatrixSurroundDecoder` turns it into the 5.1
 /// the graph and the output carry, and its own latency never reaches the timeline. It needs the graph
@@ -206,7 +209,8 @@ final class AudioShapingStage {
     func applyMatrix(to swr: OpaquePointer, input: UnsafePointer<AVChannelLayout>,
                      output: UnsafePointer<AVChannelLayout>) -> Bool {
         AudioShapingMatrix.apply(to: swr, input: input, output: output,
-                                 dialogueGain: shaping.dialogueGain, lfeMixLevel: shaping.lfeMixLevel)
+                                 dialogueGain: shaping.dialogueGain, lfeMixLevel: shaping.lfeMixLevel,
+                                 foldsSixTrack: shaping.foldsSixTrack(forSourceChannels: input.pointee.nb_channels))
     }
 
     /// Whether `configure` with these parameters would replace the graph: the rate, the output

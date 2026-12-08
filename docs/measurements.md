@@ -879,6 +879,22 @@ There is no other tick budget (#941 round 3). Ticks once ran on wall time and ex
 - **A film's matrixed track** (Basic Instinct, FLAC 2.0 24-bit, three 30 s windows): port against model -121, -113 and -104 dB. The share of the decoded energy in the surround was 19% in a scored scene and 4% and 0% in two dialogue scenes, where the centre carried 85% and 98%.
 - **Cost.** 25 to 34 times real time on one core of a 2.1 GHz Xeon at 48 kHz, so about 3%; 7 times at 192 kHz. Under callgrind 39% of the instructions are the FFT (three 2048-point complex transforms per 512-sample hop) and most of the rest the per-bin steering. The FFT is plain Swift rather than vDSP so the code that was measured is the code that ships.
 
+### 70mm six-track fold (2026-12-08)
+
+The fold's trim (`AudioShaping.sixTrackFoldTrimDB`, -6 dB) comes from the loudest 70mm six-track in the library it was written for. Both films were decoded in full (DTS-HD MA 6.0, 16-bit, ffmpeg 4.4) and folded with the fold's matrix before any trim. Levels are sample peaks of the louder of the folded left, right and centre.
+
+| Film | Unfolded peak | Folded peak | Folded above -1 dBFS |
+| --- | --- | --- | --- |
+| The Dirty Dozen (Arrow UHD), first 38 min | -2.1 dBFS | +3.0 dBFS | 5,513 samples |
+| The Dirty Dozen, 38 to 77 min | -1.6 dBFS | +5.2 dBFS | 25,089 samples |
+| The Dirty Dozen, 77 to 115 min | -1.3 dBFS | +4.5 dBFS | 23,612 samples |
+| The Dirty Dozen, 115 min to the end (the finale) | -0.04 dBFS | +6.1 dBFS | 573,548 samples (11.9 s) |
+| Logan's Run (Arrow UHD), first 95 min | -4.4 dBFS | -0.05 dBFS | 213 samples |
+
+- **The finale, sample by sample (Dirty Dozen).** Folded with no trim, 305,792 samples exceed 0 dBFS, 51,043 exceed +2, 2,155 exceed +4 and 157 exceed +5. With the -6 dB trim only those 157 reach the limiter's -1 dBFS ceiling, about 3 ms, by at most 1.1 dB. At -5 dB it would have been the 2,155 (45 ms, up to 2.1 dB).
+- **What the centre sums.** The centre takes the centre plus half of each centre-pair channel, and in the finale both follow the centre closely (0.88 and 0.95), so the centre is the channel that peaks.
+- **The pair is screen sound.** Correlation with the front neighbour (100 Hz to 6 kHz), ten 20 s windows: left-centre to left 0.65 to 0.95, right-centre to right 0.51 to 0.97. A surround channel of the same era tracks the fronts far less (0.03 to 0.31 on the other 70mm tracks checked).
+
 ## Host API
 
 Measurements and API history behind [api.md](api.md).

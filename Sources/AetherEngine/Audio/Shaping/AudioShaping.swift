@@ -14,7 +14,8 @@ import Foundation
 /// The channel work is a remix matrix handed to libswresample (`AudioShapingMatrix`); the stereo
 /// dialogue lift and the dynamics are libavfilter's `dialoguenhance`, `acompressor` and `alimiter`
 /// (`AudioShapingGraph`). The matrix surround decode (`matrixSurroundStreams`) is
-/// `MatrixSurroundDecoder`, between the two.
+/// `MatrixSurroundDecoder`, between the two. The 70mm six-track fold (`sixTrackFoldStreams`) is a
+/// matrix of its own (`SixTrackFold`) in the resampler's place.
 public struct AudioShaping: Sendable, Equatable, Hashable {
 
     /// Upper bound on the channels the session outputs; nil keeps the source's (today's behaviour).
@@ -75,9 +76,25 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
     /// source is on the host's list. The host-facing value never sets it.
     var decodesMatrix = false
 
+    /// Container stream indices (`TrackInfo.id`) of 70mm six-track tracks whose left-centre and
+    /// right-centre screen channels are labelled as side surrounds. Such a track reads as 6.0: front
+    /// left, right and centre, a back centre (the one surround of a 70mm print) and the side pair, so
+    /// without this the pair plays from the surround speakers. While one of them plays, the pair goes
+    /// back onto the screen (`SixTrackFold`): half of each into its two neighbouring front channels
+    /// at -3 dB, the back centre at -3 dB into each surround, the LFE silent, everything
+    /// `sixTrackFoldTrimDB` lower for headroom. It leaves as 5.1. Empty (the default) folds nothing.
+    ///
+    /// The engine does not judge whether a track is a 70mm six-track; the host lists the ones it knows
+    /// are (from the track's title). A listed track whose decoded layout is not exactly that 6.0, or a
+    /// session with a `maxChannels` cap below 6 or `binaural`, plays as it would unlisted.
+    public var sixTrackFoldStreams: Set<Int>
+
+    /// Set by `resolved(forStream:)` like `decodesMatrix`: whether the source is on the fold list.
+    var foldsSixTrack = false
+
     public init(maxChannels: Int? = nil, dialogueGainDB: Double = 0, compressor: Compressor? = nil,
                 loudnessTargetLUFS: Double? = nil, lfeMixDB: Double? = nil, binaural: Bool = false,
-                matrixSurroundStreams: Set<Int> = []) {
+                matrixSurroundStreams: Set<Int> = [], sixTrackFoldStreams: Set<Int> = []) {
         self.maxChannels = maxChannels
         self.dialogueGainDB = dialogueGainDB
         self.compressor = compressor
@@ -85,10 +102,16 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
         self.lfeMixDB = lfeMixDB
         self.binaural = binaural
         self.matrixSurroundStreams = matrixSurroundStreams
+        self.sixTrackFoldStreams = sixTrackFoldStreams
     }
 
     /// The channel count a matrix-decoded stereo source leaves with (5.1).
     static let matrixDecodedChannels: Int32 = 6
+
+    /// How much the six-track fold lowers everything, in dB: the headroom five screen channels need
+    /// in three speakers. Folded at full level, The Dirty Dozen's 70mm track peaked at +6.1 dBFS in
+    /// its finale; at -6 dB about 3 ms of it reaches the limiter, by at most 1.1 dB (measurements.md).
+    static let sixTrackFoldTrimDB: Double = -6
 
     /// The LFE levels the engine takes. +10 dB is the cinema LFE playback gain, nobody needs more.
     public static let lfeMixRange: ClosedRange<Double> = -20 ... 10
@@ -166,18 +189,21 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
                      lfeMixDB: lfeMixDB.flatMap { db in
                          db.isFinite ? min(max(db, Self.lfeMixRange.lowerBound), Self.lfeMixRange.upperBound) : nil },
                      binaural: binaural,
-                     matrixSurroundStreams: matrixSurroundStreams.filter { $0 >= 0 })
+                     matrixSurroundStreams: matrixSurroundStreams.filter { $0 >= 0 },
+                     sixTrackFoldStreams: sixTrackFoldStreams.filter { $0 >= 0 })
         c.decodesMatrix = decodesMatrix
+        c.foldsSixTrack = foldsSixTrack
         return c
     }
 
     /// Whether this value asks for anything at all. An inactive value leaves every route as it was.
     /// A cap of 8 is no cap: nothing the engine carries has more.
     public var isActive: Bool {
-        shapesBeyondMatrix || !clamped.matrixSurroundStreams.isEmpty
+        let c = clamped
+        return shapesBeyondMatrix || !c.matrixSurroundStreams.isEmpty || !c.sixTrackFoldStreams.isEmpty
     }
 
-    /// Whether anything but the matrix surround list is asked for.
+    /// Whether anything but the per-track lists (matrix surround, six-track fold) is asked for.
     var shapesBeyondMatrix: Bool {
         let c = clamped
         return (c.maxChannels ?? 8) < 8 || c.dialogueGainDB > 0 || c.compressor != nil || c.loudnessTargetLUFS != nil
@@ -185,11 +211,13 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
     }
 
     /// This value as the pipeline for the source at container stream `index` applies it: the matrix
-    /// surround decode is on when the host listed that stream. Every pipeline resolves the session's
-    /// value before asking `isActive(forSourceChannels:)`; an unresolved value never decodes a matrix.
+    /// surround decode and the six-track fold are on when the host listed that stream. Every pipeline
+    /// resolves the session's value before asking `isActive(forSourceChannels:)`; an unresolved value
+    /// never decodes a matrix or folds a six-track.
     func resolved(forStream index: Int32?) -> AudioShaping {
         var copy = self
         copy.decodesMatrix = index.map { $0 >= 0 && matrixSurroundStreams.contains(Int($0)) } ?? false
+        copy.foldsSixTrack = index.map { $0 >= 0 && sixTrackFoldStreams.contains(Int($0)) } ?? false
         return copy
     }
 
@@ -201,19 +229,30 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
             && !c.binaural
     }
 
+    /// Whether a source of `sourceChannels` gets the six-track fold: listed, six channels, and no cap
+    /// below 5.1 or binaural asking for fewer. The layout itself is checked where it is known, in the
+    /// matrix (`AudioShapingMatrix`): a listed source that is not exactly the 6.0 is decoded unfolded.
+    func foldsSixTrack(forSourceChannels sourceChannels: Int32) -> Bool {
+        let c = clamped
+        return c.foldsSixTrack && sourceChannels == 6 && (c.maxChannels ?? 8) >= 6 && !c.binaural
+    }
+
     /// Whether this value changes anything for a source of `sourceChannels` channels (0 when not
     /// known yet). Binaural alone renders nothing for mono or stereo, so such a track keeps its
     /// stream copy instead of a decode, a limiter and a FLAC encode that would change nothing. A
-    /// matrix surround list alone changes nothing for a source it does not decode.
+    /// matrix surround list or a six-track fold list alone changes nothing for a source it does not name.
     func isActive(forSourceChannels sourceChannels: Int32) -> Bool {
-        if decodesMatrix(forSourceChannels: sourceChannels) { return true }
+        if decodesMatrix(forSourceChannels: sourceChannels) || foldsSixTrack(forSourceChannels: sourceChannels) {
+            return true
+        }
         guard shapesBeyondMatrix else { return false }
         return !(isBinauralOnly && sourceChannels > 0 && sourceChannels <= 2)
     }
 
     /// Whether binaural is the only thing asked for, so the object render may stay and render its
     /// bed binaurally instead of giving way to the channel bridge. A matrix surround list does not
-    /// count: it never applies to the multichannel tracks this is about.
+    /// count: it never applies to the multichannel tracks this is about. Nor does a six-track fold
+    /// list: binaural turns the fold off.
     var isBinauralOnly: Bool {
         var rest = clamped
         guard rest.binaural else { return false }
@@ -259,6 +298,11 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
         } else if !c.matrixSurroundStreams.isEmpty {
             parts.append("matrix surround streams " + c.matrixSurroundStreams.sorted().map(String.init).joined(separator: ","))
         }
+        if c.foldsSixTrack {
+            parts.append("six-track fold")
+        } else if !c.sixTrackFoldStreams.isEmpty {
+            parts.append("six-track fold streams " + c.sixTrackFoldStreams.sorted().map(String.init).joined(separator: ","))
+        }
         return parts.isEmpty ? "off" : parts.joined(separator: ", ")
     }
 }
@@ -277,7 +321,7 @@ public enum AudioShapingState: String, Sendable, Equatable, CaseIterable {
     static func derive(shaping: AudioShaping, pipelineApplies: Bool?) -> AudioShapingState {
         guard shaping.isActive, let pipelineApplies else { return .off }
         if pipelineApplies { return .applied }
-        // A matrix surround list alone asks nothing of a track that is not on it.
+        // A matrix surround or six-track fold list alone asks nothing of a track that is not on it.
         return shaping.shapesBeyondMatrix ? .unavailable : .off
     }
 }

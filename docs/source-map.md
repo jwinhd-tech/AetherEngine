@@ -126,6 +126,7 @@ Notes:
 | `FLACStreamInfo.swift` | Reads the `STREAMINFO` blocksize fields CoreMedia keys FLAC on, and decides when CoreMedia would refuse or mistime the track (AE#764). |
 | `RendererChannelPreference.swift` | Sodalite#256: keeps the session's channel preference from before the first renderer write and hands it back when the last renderer path ends, so the next native title is not sent at the old channel count. Also steps a refused 7.1 preference down to 5.1 instead of leaving the output in stereo. |
 | `RendererClockResume.swift` | AE#549: what a renderer path's `play()` does with a clock the system stopped rather than the host. |
+| `RendererOutputWidth.swift` | The channel count `AudioDecoder` writes for a source: three to five channels leave as 5.1, where every channel of those layouts has a place. |
 | `RendererTimeline.swift` | AE#395: the renderer axis (source time minus `origin`) the renderers and their synchronizer run on. |
 | `ResamplerInputParameters.swift` | The input a `SwrContext` was built for, so a context is rebuilt when the frames feeding it change. |
 | `SoftwareEAC3AtmosDecoder.swift` | Software path on tvOS: decodes E-AC-3 JOC through the system Atmos decoder into the speaker bed and hands it to the renderer as PCM. |
@@ -134,8 +135,9 @@ Notes:
 
 | File | What it does |
 | --- | --- |
-| `AudioShaping.swift` | `AudioShaping` (channel cap, dialogue lift, compressor, loudness target, LFE level in the fold, binaural, matrix surround list) and `AudioShapingState`: the host's request and the published answer (AE#923). |
-| `AudioShapingMatrix.swift` | The cap, the centre lift and the LFE level as one libswresample remix matrix. |
+| `AudioShaping.swift` | `AudioShaping` (channel cap, dialogue lift, compressor, loudness target, LFE level in the fold, binaural, matrix surround list, six-track fold list) and `AudioShapingState`: the host's request and the published answer (AE#923). |
+| `AudioShapingMatrix.swift` | The cap, the centre lift and the LFE level as one libswresample remix matrix; `SixTrackFold`'s matrix in its place for a listed 70mm six-track. |
+| `SixTrackFold.swift` | The 70mm six-track fold: a 6.0 track's side pair (really the left-centre and right-centre screen channels) back into the front channels, its back centre into both surrounds, as a matrix over FFmpeg's channel numbers. |
 | `AudioShapingStage.swift` | The matrix, graph and loudness normalizer as one object for `AudioBridge` and `AudioDecoder`: rebuilds the graph when the source layout, the rate or the dialogue route changes, and carries the loudness measurement and the held tail across (AUD-203, AUD-207). Runs the binaural renderer or the matrix surround decoder between the resampler and the graph. |
 | `AudioShapingGraph.swift` | The libavfilter graph after the remix: dialoguenhance + pan on stereo, acompressor, alimiter, aformat. Runs on its own sample counter so its latency never reaches the timeline. |
 | `MatrixSurroundDecoder.swift` | The matrix surround decode: a listed Lt/Rt stereo track back into left, centre, right and a surround, as 5.1, per STFT bin; its own plain-Swift FFT; latency taken back out like the graph's. |

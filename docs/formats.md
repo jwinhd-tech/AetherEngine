@@ -817,7 +817,7 @@ AVPlayer ends a muxed HLS item the moment its audio runs out, however much video
 
 ### Audio shaping
 
-`LoadOptions.audioShaping` / `setAudioShaping(_:)` (AE#923) shape the decoded PCM before it is re-encoded (loopback) or rendered (software host, FFmpeg audio-only host). Seven settings, in any combination:
+`LoadOptions.audioShaping` / `setAudioShaping(_:)` (AE#923) shape the decoded PCM before it is re-encoded (loopback) or rendered (software host, FFmpeg audio-only host). Eight settings, in any combination:
 
 | Setting | Field | What it does |
 | --- | --- | --- |
@@ -828,6 +828,7 @@ AVPlayer ends a muxed HLS item the moment its audio runs out, however much video
 | LFE in the fold | `lfeMixDB` | Keeps the LFE when the cap folds it away (AE#1044) |
 | Binaural | `binaural` | Renders surround and heights to stereo for headphones |
 | Matrix surround decode | `matrixSurroundStreams` | Decodes the listed Dolby Stereo / Dolby Surround tracks into 5.1 |
+| 70mm six-track fold | `sixTrackFoldStreams` | Puts the listed 70mm tracks' left-centre and right-centre back on the screen |
 
 **Channel cap (`maxChannels`).** The source is folded to at most that many channels with libswresample's own downmix (centre and surrounds at -3 dB, LFE dropped), the same fold the route would otherwise make. A cap decides the bridge encoder as a source with that many channels would, so a 5.1 source capped to stereo is FLAC, not stereo E-AC-3. A source is never upmixed.
 
@@ -952,6 +953,35 @@ The window is 2048 points at 48 kHz (4096 at 96 kHz, 8192 above 100 kHz), so abo
 - A source panned 45 degrees between two outputs comes back within 0.2 dB of its total.
 - A centred click comes out of the centre on its own sample.
 - About 3% of one core at 48 kHz on a 2.1 GHz Xeon. The FFT is plain Swift, the same code on every platform.
+
+### 70mm six-track fold
+
+`AudioShaping(sixTrackFoldStreams:)` folds a 70mm six-track whose screen channels are labelled as surrounds back into a 5.1 that plays them from the front.
+
+**The problem.** A 70mm six-track print has five screen channels (left, left-centre, centre, right-centre, right) and one surround. Some discs carry it as 6.0 with the left-centre and right-centre pair labelled as the side surrounds and the surround as the back centre. Every player then sends the pair to the surround speakers.
+
+- Measured on The Dirty Dozen (Arrow UHD): the "side" pair follows the front channels (correlation 0.65 to 0.97 with its front neighbour, 100 Hz to 6 kHz). It carries about 6% of the sound in a typical scene and 35% in the finale.
+- Folded to 5.1 by libswresample's default, that pair lands in the rear speakers at full level.
+
+**Which tracks.** The host lists them by container stream index (`TrackInfo.id`), the way it lists matrixed stereo. The engine does not guess: a 6.0 can also be a real three-surround mix.
+
+- A listed track is folded while it plays, and only if its decoded layout is exactly FL FR FC BC SL SR. Any other layout plays as it would unlisted, and the log says so.
+- A `maxChannels` cap below 6 or `binaural` turns the fold off.
+- An unlisted track plays as before. A list on its own does not move any other track onto the bridge.
+
+**What comes out.** 5.1, the way a 70mm cinema played the six tracks (`SixTrackFold`):
+
+| Output | Content |
+| --- | --- |
+| Front left | Left, plus the left-centre at -3 dB |
+| Front right | Right, plus the right-centre at -3 dB |
+| Centre | Centre, plus the left-centre and the right-centre at -3 dB each |
+| Surround pair | The one surround at -3 dB in each |
+| LFE | Silent: a 70mm six-track carries its bass in the mains |
+
+- -3 dB on each side is a constant-power pan to the midpoint, so a sound on the left-centre comes out between left and centre at its own power.
+- **Headroom.** Folding five screen channels into three sums sound the mix spread over five speakers. Everything is lowered by 6 dB (`AudioShaping.sixTrackFoldTrimDB`). The shaping limiter (-1 dBFS) catches what is left. On The Dirty Dozen that is about 3 ms of the whole film, by at most 1.1 dB, against 12 s by up to 7 dB without the trim. See [measurements › 70mm six-track fold](measurements.md#70mm-six-track-fold-2026-12-08).
+- On the loopback the 5.1 leaves through the bridge like any shaped source: FLAC in `.lossless`, E-AC-3 in `.surroundCompat`. On the software host it leaves as 6-channel PCM.
 
 ### Audio a build has no decoder for
 

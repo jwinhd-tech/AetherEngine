@@ -16,6 +16,11 @@ import AetherLibswresample
 /// by the limiter in `AudioShapingGraph`, which runs whenever shaping is active. Normalizing
 /// instead would buy headroom by turning everything down by the worst-case sum (7.6 dB on a 5.1 fold),
 /// which is the opposite of what a viewer who cannot hear the dialogue asked for.
+///
+/// A source on the six-track fold list (`AudioShaping.foldsSixTrack`) whose layout is exactly the 6.0 a
+/// mislabelled 70mm six-track reads as gets `SixTrackFold`'s matrix in place of libswresample's
+/// default, which would play its left-centre and right-centre screen channels from the surrounds. The
+/// dialogue lift applies to that matrix the same way.
 enum AudioShapingMatrix {
 
     /// Row-major `[output][input]` coefficients, `stride` = input channel count, or nil when the
@@ -27,7 +32,8 @@ enum AudioShapingMatrix {
         input rawInput: UnsafePointer<AVChannelLayout>,
         output rawOutput: UnsafePointer<AVChannelLayout>,
         dialogueGain: Double,
-        lfeMixLevel: Double = 0
+        lfeMixLevel: Double = 0,
+        foldsSixTrack: Bool = false
     ) -> [Double]? {
         let inCount = Int(rawInput.pointee.nb_channels)
         let outCount = Int(rawOutput.pointee.nb_channels)
@@ -39,7 +45,7 @@ enum AudioShapingMatrix {
         return withUnsafePointer(to: &inLayout) { input in
             withUnsafePointer(to: &outLayout) { output in
                 coefficients(resolvedInput: input, output: output, inCount: inCount, outCount: outCount,
-                             dialogueGain: dialogueGain, lfeMixLevel: lfeMixLevel)
+                             dialogueGain: dialogueGain, lfeMixLevel: lfeMixLevel, foldsSixTrack: foldsSixTrack)
             }
         }
     }
@@ -58,11 +64,19 @@ enum AudioShapingMatrix {
         inCount: Int,
         outCount: Int,
         dialogueGain: Double,
-        lfeMixLevel: Double
+        lfeMixLevel: Double,
+        foldsSixTrack: Bool
     ) -> [Double]? {
         let lift = dialogueGain.isFinite && dialogueGain > 1 ? dialogueGain : 1
         // Same layout in and out folds nothing, so the LFE level has nothing to act on there.
         let lfe = lfeMixLevel.isFinite && lfeMixLevel > 0 ? lfeMixLevel : 0
+        if foldsSixTrack, var fold = SixTrackFold.coefficients(
+            input: channels(of: input), output: channels(of: output), trimDB: AudioShaping.sixTrackFoldTrimDB) {
+            if lift > 1, let centre = frontCentreIndex(of: input) {
+                for o in 0..<outCount { fold[o * inCount + centre] *= lift }
+            }
+            return fold
+        }
         if lift == 1, av_channel_layout_compare(input, output) == 0 { return nil }
 
         var matrix = [Double](repeating: 0, count: inCount * outCount)
@@ -85,6 +99,14 @@ enum AudioShapingMatrix {
         return matrix
     }
 
+    /// The layout's channels as `AVChannel` numbers, in order (an unspecified order already resolved to the
+    /// default for its count by the caller).
+    static func channels(of layout: UnsafePointer<AVChannelLayout>) -> [Int32] {
+        (0..<max(Int(layout.pointee.nb_channels), 0)).map {
+            Int32(truncatingIfNeeded: av_channel_layout_channel_from_index(layout, UInt32($0)).rawValue)
+        }
+    }
+
     /// Whether the source carries a front centre the matrix can lift. Read in the default order for
     /// an unspecified layout, like `coefficients`. A mono source counts as no centre: its one channel
     /// is the whole mix, not the dialogue.
@@ -100,10 +122,24 @@ enum AudioShapingMatrix {
         input: UnsafePointer<AVChannelLayout>,
         output: UnsafePointer<AVChannelLayout>,
         dialogueGain: Double,
-        lfeMixLevel: Double
+        lfeMixLevel: Double,
+        foldsSixTrack: Bool = false
     ) -> Bool {
+        if foldsSixTrack {
+            let source = channels(of: input)
+            let outWidth = Int(output.pointee.nb_channels)
+            let message: String
+            if SixTrackFold.takes(source) {
+                message = "[AudioShaping] six-track fold: left-centre and right-centre to the front, "
+                    + "the surround to both rears, \(outWidth)ch out, \(AudioShaping.sixTrackFoldTrimDB) dB"
+            } else {
+                message = "[AudioShaping] six-track fold listed, but the source is not the 6.0 it is for "
+                    + "(\(source.count)ch \(source)); it plays unfolded"
+            }
+            EngineLog.emit(message, category: .session)
+        }
         guard let matrix = coefficients(input: input, output: output, dialogueGain: dialogueGain,
-                                        lfeMixLevel: lfeMixLevel) else { return true }
+                                        lfeMixLevel: lfeMixLevel, foldsSixTrack: foldsSixTrack) else { return true }
         let ret = matrix.withUnsafeBufferPointer { buf in
             swr_set_matrix(swr, buf.baseAddress, input.pointee.nb_channels)
         }

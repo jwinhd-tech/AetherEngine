@@ -212,6 +212,7 @@ A seek closes the arm again. Why both conditions:
 
 - The two functions live side by side. A test holds them against each other twice: once structurally, and once by rendering each channel through a real downmix.
 - 6.1 is the one channel count CoreAudio has no matching tag for. So the resampler is pointed at 6.1(back), rather than leaving the common tags for a `UseChannelDescriptions` layout.
+- **Three to five channels leave as 5.1** (`RendererOutputWidth`). FFmpeg's default layouts for those counts (2.1, 4.0, 5.0) have no place for some channels such a source carries. A 3.0 source lost its centre into the fronts, 3.1 and 4.1 lost the LFE, quad folded its rear pair into one back centre, and a five-channel left, right, LFE and side pair (Jesus Christ Superstar's DTS-HD MA "4.1" remix) lost the LFE. 5.1 has a place for every one of them, and a one-surround layout (4.0) gets its surround -3 dB in each rear. The renderer path asks the session for the same 6 channels (`ownSourceChannels`). Every other count keeps its own.
 
 **Audio timestamps come from a sample count.** `AudioDecoder` stamps each `CMSampleBuffer` from a running sample count anchored to the first frame (`AudioClockAnchor`), not from the container's rounded per-packet PTS.
 

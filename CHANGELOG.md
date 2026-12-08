@@ -18,8 +18,20 @@ the public-API contract.
   implied. A host can now list such tracks; a listed stereo track is decoded per STFT bin back into the
   four channels and leaves as 5.1, the surround 15 ms late at -3 dB in each rear, the LFE silent. The
   decoder is `MatrixSurroundDecoder`. An unlisted track plays as before.
+- **A 70mm six-track can play its screen channels from the front (`AudioShaping.sixTrackFoldStreams`).**
+  Some discs carry a 70mm six-track as 6.0, its left-centre and right-centre screen channels labelled as
+  side surrounds, so every player sent them to the surround speakers. A host can now list such tracks; a
+  listed track whose layout is exactly that 6.0 is folded into 5.1 with the pair half in each
+  neighbouring front channel, the one surround in both rears, 6 dB lower for headroom. The matrix is
+  `SixTrackFold`. An unlisted track, or any other layout, plays as before.
 
 ### Fixed
+
+- **Three to five channel audio keeps every channel on the software host.** `AudioDecoder` wrote FFmpeg's
+  default layout for the source's count, and those (2.1, 4.0, 5.0) have no place for some channels such
+  a source carries: a 3.0 source's centre folded into the fronts, 3.1 and 4.1 lost the LFE, quad's rear
+  pair became one back centre, and a left, right, LFE and side-pair track lost the LFE. These widths now
+  leave as 5.1 (`RendererOutputWidth`), and the renderer path asks the session for 6 channels to match.
 
 - **The bitrate fields keep reading after a skip back (AE#514).** The played-media ledger dropped every
   span the playhead read, and everything a seek jumped over. A skip back plays from AVPlayer's buffer, the

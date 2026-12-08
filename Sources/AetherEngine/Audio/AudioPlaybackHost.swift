@@ -178,8 +178,9 @@ final class AudioPlaybackHost {
 
         let aDec = AudioDecoder()
         aDec.shaping = audioShaping.resolved(forStream: resolvedAudioIdx)
-        matrixDecodeApplied = aDec.shaping.decodesMatrix(
-            forSourceChannels: aStream.pointee.codecpar?.pointee.ch_layout.nb_channels ?? 0)
+        let sourceChannels = aStream.pointee.codecpar?.pointee.ch_layout.nb_channels ?? 0
+        listedShapingApplied = aDec.shaping.decodesMatrix(forSourceChannels: sourceChannels)
+            || aDec.shaping.foldsSixTrack(forSourceChannels: sourceChannels)
         aDec.normalizationGainDB = normalizationGainDB
         try aDec.open(stream: aStream)
         self.audioDecoder = aDec
@@ -364,7 +365,7 @@ final class AudioPlaybackHost {
         audioOutput = nil
         audioDecoder?.close()
         audioDecoder = nil
-        matrixDecodeApplied = false
+        listedShapingApplied = false
         demuxer?.close()
         demuxer = nil
 
@@ -375,10 +376,11 @@ final class AudioPlaybackHost {
     /// AE#923: the host's audio shaping, handed to the decoder when the session opens.
     var audioShaping = AudioShaping()
 
-    /// What the engine reports as applied (AE#923): every setting acts on this host's PCM, except a
-    /// matrix surround list, which counts only when it names the stereo track this session plays.
-    var audioShapingApplied: Bool { audioShaping.shapesBeyondMatrix || matrixDecodeApplied }
-    private var matrixDecodeApplied = false
+    /// What the engine reports as applied (AE#923): every setting acts on this host's PCM, except the
+    /// matrix surround and six-track fold lists, which count only when they name the track this
+    /// session plays.
+    var audioShapingApplied: Bool { audioShaping.shapesBeyondMatrix || listedShapingApplied }
+    private var listedShapingApplied = false
 
     /// Sodalite#242: the track's loudness correction in dB, nil for none. Live: reaches the running
     /// decoder, which ramps to it over one buffer.

@@ -2085,7 +2085,9 @@ extension AetherEngine {
             if shaping.decodesMatrix(forSourceChannels: Int32(clamping: track.channels)) {
                 return Int(AudioShaping.matrixDecodedChannels)
             }
-            return track.channels
+            // The software decoder writes three to five channels as 5.1 (`RendererOutputWidth`), so the
+            // route is negotiated for the 6 it hands over.
+            return Int(RendererOutputWidth.channels(forSource: Int32(clamping: track.channels)))
         }
         return nil
     }

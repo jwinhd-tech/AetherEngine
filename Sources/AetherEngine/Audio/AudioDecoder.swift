@@ -202,6 +202,8 @@ final class AudioDecoder: @unchecked Sendable {
         let rate = frame.pointee.sample_rate > 0 ? frame.pointee.sample_rate : sampleRate
         let frameChannels = frame.pointee.ch_layout.nb_channels
         var width = frameChannels > 0 && frameChannels <= 8 ? frameChannels : channels
+        // Three to five channels leave as 5.1, where every channel of those layouts has a place.
+        width = RendererOutputWidth.channels(forSource: width)
         if shaping.isActive { width = shaping.outputChannels(forSource: width) }
         return (rate, width)
     }
