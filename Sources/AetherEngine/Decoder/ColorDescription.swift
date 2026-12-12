@@ -122,3 +122,45 @@ extension ColorDescription {
         return max(0, Int(bitsPerRawSample))
     }
 }
+
+// MARK: - Branch `exact-heights`: untagged standard definition is BT.601
+
+extension ColorDescription {
+
+    /// Whether a picture is standard definition: narrower than 1280 and no taller than 576 lines. This
+    /// is mpv's rule for guessing an untagged picture's colour (Kodi and Infuse read SD the same way),
+    /// and the width keeps a 1280x536 scope crop of an HD film out of it. A width that is not known
+    /// leaves the height to decide.
+    static func isStandardDefinition(width: Int32?, height: Int32) -> Bool {
+        guard height > 0, height <= 576 else { return false }
+        guard let width, width > 0 else { return true }
+        return width < 1280
+    }
+
+    /// Whether an SD picture of `height` lines is NTSC (486 lines or fewer): SMPTE-C primaries rather
+    /// than EBU.
+    static func isNTSC(height: Int32) -> Bool { height <= 486 }
+
+    /// The BT.601 description an untagged SD stream is marked with, or nil when it does not apply.
+    ///
+    /// DVDs and SD broadcast are made in BT.601, and a stream that declares neither primaries nor
+    /// matrix played as BT.709 (AE#654), the HD reading, so its colours were off. Only such a stream is
+    /// touched: SMPTE-C primaries and the SMPTE 170M matrix up to 486 lines (NTSC), EBU primaries and
+    /// the BT.470BG matrix above (PAL; the two matrices are the same BT.601 coefficients). A declared
+    /// transfer and range are kept; otherwise the BT.709 curve (BT.601's) and limited range. A Dolby
+    /// Vision stream is described by its record and is left alone.
+    static func standardDefinition(for declared: ColorDescription, width: Int32, height: Int32,
+                                   isDolbyVision: Bool) -> ColorDescription? {
+        guard !isDolbyVision, isStandardDefinition(width: width, height: height),
+              declared.primaries == AVCOL_PRI_UNSPECIFIED || declared.primaries == AVCOL_PRI_RESERVED
+                || declared.primaries == AVCOL_PRI_RESERVED0,
+              declared.matrix == AVCOL_SPC_UNSPECIFIED || declared.matrix == AVCOL_SPC_RESERVED else { return nil }
+        let ntsc = isNTSC(height: height)
+        return ColorDescription(
+            primaries: ntsc ? AVCOL_PRI_SMPTE170M : AVCOL_PRI_BT470BG,
+            transfer: declared.transfer == AVCOL_TRC_UNSPECIFIED || declared.transfer == AVCOL_TRC_RESERVED
+                || declared.transfer == AVCOL_TRC_RESERVED0 ? AVCOL_TRC_BT709 : declared.transfer,
+            matrix: ntsc ? AVCOL_SPC_SMPTE170M : AVCOL_SPC_BT470BG,
+            range: declared.range == AVCOL_RANGE_UNSPECIFIED ? AVCOL_RANGE_MPEG : declared.range)
+    }
+}

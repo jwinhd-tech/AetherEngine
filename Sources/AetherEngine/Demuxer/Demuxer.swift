@@ -848,6 +848,7 @@ public final class Demuxer: @unchecked Sendable {
         reportOpenStage(.streamsProbed)
         promoteAlternativeTransferHLG()
         applyUntaggedVideoColor()
+        applyStandardDefinitionColor()
     }
 
     /// Open a custom `IOReader` source. `formatHint` disambiguates probing when
@@ -1227,6 +1228,7 @@ public final class Demuxer: @unchecked Sendable {
         avioProvider?.markOpenPhaseFinished()
         promoteAlternativeTransferHLG()
         applyUntaggedVideoColor()
+        applyStandardDefinitionColor()
     }
 
     /// AE#585: bracket the host's bounded index pass (the cue prewarm and the cursor reset that
@@ -2066,6 +2068,38 @@ public final class Demuxer: @unchecked Sendable {
         EngineLog.emit(
             "[Demuxer] AE#1103 stream=\(index): untagged \(reading.depth)-bit video shown as \(name) "
             + "(untaggedVideoColor)", category: .demux)
+    }
+
+    /// Branch `exact-heights`: mark an untagged standard-definition stream BT.601 in `codecpar`
+    /// (`ColorDescription.standardDefinition`). Like the AE#1103 assumption above it is written there
+    /// because every later reader takes it from there: the native route's `colr`, the display criteria,
+    /// the software decoders' frame backfill and the probe. Without it an untagged DVD or SD encode
+    /// played as BT.709 (AE#654) on both routes. After the AE#1103 assumption, so a stream the host
+    /// described is left as described.
+    private func applyStandardDefinitionColor() {
+        guard !openProfile.skipStreamInfo else { return }
+        let index = videoStreamIndex
+        typealias Reading = (applied: ColorDescription, width: Int32, height: Int32)
+        guard let reading = withStream(at: index, { stream -> Reading? in
+            guard stream.pointee.discard != AVDISCARD_ALL, let par = stream.pointee.codecpar else { return nil }
+            let width = par.pointee.width, height = par.pointee.height
+            guard let applied = ColorDescription.standardDefinition(
+                for: ColorDescription(codecpar: par), width: width, height: height,
+                isDolbyVision: AetherEngine.dvConfig(stream: stream) != nil) else { return nil }
+            return (applied, width, height)
+        }) ?? nil else { return }
+
+        _ = withStream(at: index) { stream in
+            guard let par = stream.pointee.codecpar else { return }
+            par.pointee.color_primaries = reading.applied.primaries
+            par.pointee.color_trc = reading.applied.transfer
+            par.pointee.color_space = reading.applied.matrix
+            par.pointee.color_range = reading.applied.range
+        }
+        let system = ColorDescription.isNTSC(height: reading.height) ? "NTSC, SMPTE-C" : "PAL, EBU"
+        EngineLog.emit(
+            "[Demuxer] stream=\(index): untagged SD video (\(reading.width)x\(reading.height)) shown as BT.601 "
+            + "(\(system))", category: .demux)
     }
 
     /// Whether one of the first video packets holds an unspec62 NAL, the Dolby Vision RPU. Same budget

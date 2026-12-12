@@ -449,7 +449,8 @@ public enum DolbyVisionHandling: String, Sendable, Equatable, CaseIterable {
 
 /// What an untagged video stream is shown as. See `LoadOptions.untaggedVideoColor` (AE#1103).
 public enum UntaggedVideoColor: Sendable, Equatable {
-    /// The engine's own reading. An untagged stream is SDR and is presented as BT.709 (AE#654).
+    /// The engine's own reading. An untagged stream is SDR and is presented as BT.709 (AE#654); on branch
+    /// `exact-heights` an untagged SD stream (narrower than 1280, 576 lines or fewer) is presented as BT.601.
     case standard
     /// HDR10, which is BT.2020 primaries, PQ transfer (SMPTE ST 2084) and the BT.2020 non-constant-luminance matrix.
     case hdr10
