@@ -21,6 +21,10 @@ import AetherLibswresample
 /// mislabelled 70mm six-track reads as gets `SixTrackFold`'s matrix in place of libswresample's
 /// default, which would play its left-centre and right-centre screen channels from the surrounds. The
 /// dialogue lift applies to that matrix the same way.
+///
+/// A source on the mono list (`AudioShaping.centresMono`), mono or the front pair, gets `MonoCentre`'s
+/// matrix: the whole mix in the centre of the 5.1, every other channel silent. The dialogue lift does not
+/// apply to it: a mono mix is the whole film, not the dialogue.
 enum AudioShapingMatrix {
 
     /// Row-major `[output][input]` coefficients, `stride` = input channel count, or nil when the
@@ -33,7 +37,8 @@ enum AudioShapingMatrix {
         output rawOutput: UnsafePointer<AVChannelLayout>,
         dialogueGain: Double,
         lfeMixLevel: Double = 0,
-        foldsSixTrack: Bool = false
+        foldsSixTrack: Bool = false,
+        centresMono: Bool = false
     ) -> [Double]? {
         let inCount = Int(rawInput.pointee.nb_channels)
         let outCount = Int(rawOutput.pointee.nb_channels)
@@ -45,7 +50,8 @@ enum AudioShapingMatrix {
         return withUnsafePointer(to: &inLayout) { input in
             withUnsafePointer(to: &outLayout) { output in
                 coefficients(resolvedInput: input, output: output, inCount: inCount, outCount: outCount,
-                             dialogueGain: dialogueGain, lfeMixLevel: lfeMixLevel, foldsSixTrack: foldsSixTrack)
+                             dialogueGain: dialogueGain, lfeMixLevel: lfeMixLevel, foldsSixTrack: foldsSixTrack,
+                             centresMono: centresMono)
             }
         }
     }
@@ -65,9 +71,13 @@ enum AudioShapingMatrix {
         outCount: Int,
         dialogueGain: Double,
         lfeMixLevel: Double,
-        foldsSixTrack: Bool
+        foldsSixTrack: Bool,
+        centresMono: Bool
     ) -> [Double]? {
         let lift = dialogueGain.isFinite && dialogueGain > 1 ? dialogueGain : 1
+        if centresMono, let centre = MonoCentre.coefficients(input: channels(of: input), output: channels(of: output)) {
+            return centre
+        }
         // Same layout in and out folds nothing, so the LFE level has nothing to act on there.
         let lfe = lfeMixLevel.isFinite && lfeMixLevel > 0 ? lfeMixLevel : 0
         if foldsSixTrack, var fold = SixTrackFold.coefficients(
@@ -123,8 +133,21 @@ enum AudioShapingMatrix {
         output: UnsafePointer<AVChannelLayout>,
         dialogueGain: Double,
         lfeMixLevel: Double,
-        foldsSixTrack: Bool = false
+        foldsSixTrack: Bool = false,
+        centresMono: Bool = false
     ) -> Bool {
+        if centresMono {
+            let source = channels(of: input)
+            let outWidth = Int(output.pointee.nb_channels)
+            let message: String
+            if MonoCentre.takes(source) && channels(of: output).contains(MonoCentre.frontCentre) {
+                message = "[AudioShaping] mono centre: \(source.count)ch to the centre speaker, \(outWidth)ch out"
+            } else {
+                message = "[AudioShaping] mono centre listed, but the source is not mono or the front pair "
+                    + "(\(source.count)ch \(source)); it plays on the front pair"
+            }
+            EngineLog.emit(message, category: .session)
+        }
         if foldsSixTrack {
             let source = channels(of: input)
             let outWidth = Int(output.pointee.nb_channels)
@@ -139,7 +162,8 @@ enum AudioShapingMatrix {
             EngineLog.emit(message, category: .session)
         }
         guard let matrix = coefficients(input: input, output: output, dialogueGain: dialogueGain,
-                                        lfeMixLevel: lfeMixLevel, foldsSixTrack: foldsSixTrack) else { return true }
+                                        lfeMixLevel: lfeMixLevel, foldsSixTrack: foldsSixTrack,
+                                        centresMono: centresMono) else { return true }
         let ret = matrix.withUnsafeBufferPointer { buf in
             swr_set_matrix(swr, buf.baseAddress, input.pointee.nb_channels)
         }

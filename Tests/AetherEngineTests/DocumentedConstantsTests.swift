@@ -509,6 +509,17 @@ final class DocumentedConstantsTests: XCTestCase {
         assertDocumented("**Three to five channels leave as 5.1** (`RendererOutputWidth`)", docs)
     }
 
+    // MARK: - Mono centre
+
+    /// docs/formats.md states how a mono track is centred, which sets how loud a centred film plays.
+    func testMonoCentreNumbersMatchDocumentation() throws {
+        let docs = try documentation()
+        XCTAssertEqual(MonoCentre.stereoWeight, 0.5)
+        XCTAssertEqual(AudioShaping.monoCentredChannels, 6)
+        assertDocumented("| 2.0 | Half of left plus half of right | Silent |", docs)
+        assertDocumented("| 1.0 | The one channel, at its own level | Silent |", docs)
+    }
+
     // MARK: - The Atmos rendition's CHANNELS value
 
     /// docs/formats.md and docs/source-map.md both print the CHANNELS value a stream-copied

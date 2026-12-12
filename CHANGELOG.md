@@ -24,6 +24,12 @@ the public-API contract.
   listed track whose layout is exactly that 6.0 is folded into 5.1 with the pair half in each
   neighbouring front channel, the one surround in both rears, 6 dB lower for headroom. The matrix is
   `SixTrackFold`. An unlisted track, or any other layout, plays as before.
+- **A mono track can play from the centre speaker (`AudioShaping.monoCentreStreams`).** A mono film was
+  mixed for one speaker behind the screen, but a 1.0 track played from left and right (CoreAudio's Mono
+  up-mix) and a dual-mono 2.0 track as plain stereo, the centre speaker silent. A host can now list such
+  tracks; a listed mono or front-pair track leaves as 5.1 with the whole mix in the centre at unity gain
+  (a 2.0 track's sides averaged) and every other channel silent. The matrix is `MonoCentre`. A track on
+  the matrix surround list is decoded instead; an unlisted track plays as before.
 - **Untagged SD shows as BT.601 (branch `exact-heights`).** A picture narrower than 1280 and no taller
   than 576 lines that declares neither primaries nor matrix was shown as BT.709, the HD reading. It now
   gets the BT.601 matrix with SMPTE-C (up to 486 lines) or EBU primaries, as DVDs are made, on both routes:

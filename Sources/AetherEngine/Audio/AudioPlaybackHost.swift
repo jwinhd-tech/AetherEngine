@@ -181,6 +181,7 @@ final class AudioPlaybackHost {
         let sourceChannels = aStream.pointee.codecpar?.pointee.ch_layout.nb_channels ?? 0
         listedShapingApplied = aDec.shaping.decodesMatrix(forSourceChannels: sourceChannels)
             || aDec.shaping.foldsSixTrack(forSourceChannels: sourceChannels)
+            || aDec.shaping.centresMono(forSourceChannels: sourceChannels)
         aDec.normalizationGainDB = normalizationGainDB
         try aDec.open(stream: aStream)
         self.audioDecoder = aDec

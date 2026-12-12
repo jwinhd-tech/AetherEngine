@@ -136,7 +136,8 @@ Notes:
 | File | What it does |
 | --- | --- |
 | `AudioShaping.swift` | `AudioShaping` (channel cap, dialogue lift, compressor, loudness target, LFE level in the fold, binaural, matrix surround list, six-track fold list) and `AudioShapingState`: the host's request and the published answer (AE#923). |
-| `AudioShapingMatrix.swift` | The cap, the centre lift and the LFE level as one libswresample remix matrix; `SixTrackFold`'s matrix in its place for a listed 70mm six-track. |
+| `AudioShapingMatrix.swift` | The cap, the centre lift and the LFE level as one libswresample remix matrix; `SixTrackFold`'s matrix in its place for a listed 70mm six-track, `MonoCentre`'s for a listed mono track. |
+| `MonoCentre.swift` | The mono centre: a listed 1.0 or dual-mono 2.0 track into the centre of a 5.1, every other channel silent, as a matrix over FFmpeg's channel numbers (no FFmpeg import, so its tests run anywhere). |
 | `SixTrackFold.swift` | The 70mm six-track fold: a 6.0 track's side pair (really the left-centre and right-centre screen channels) back into the front channels, its back centre into both surrounds, as a matrix over FFmpeg's channel numbers. |
 | `AudioShapingStage.swift` | The matrix, graph and loudness normalizer as one object for `AudioBridge` and `AudioDecoder`: rebuilds the graph when the source layout, the rate or the dialogue route changes, and carries the loudness measurement and the held tail across (AUD-203, AUD-207). Runs the binaural renderer or the matrix surround decoder between the resampler and the graph. |
 | `AudioShapingGraph.swift` | The libavfilter graph after the remix: dialoguenhance + pan on stereo, acompressor, alimiter, aformat. Runs on its own sample counter so its latency never reaches the timeline. |

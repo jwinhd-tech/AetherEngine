@@ -983,6 +983,35 @@ The window is 2048 points at 48 kHz (4096 at 96 kHz, 8192 above 100 kHz), so abo
 - **Headroom.** Folding five screen channels into three sums sound the mix spread over five speakers. Everything is lowered by 6 dB (`AudioShaping.sixTrackFoldTrimDB`). The shaping limiter (-1 dBFS) catches what is left. On The Dirty Dozen that is about 3 ms of the whole film, by at most 1.1 dB, against 12 s by up to 7 dB without the trim. See [measurements › 70mm six-track fold](measurements.md#70mm-six-track-fold-2026-12-08).
 - On the loopback the 5.1 leaves through the bridge like any shaped source: FLAC in `.lossless`, E-AC-3 in `.surroundCompat`. On the software host it leaves as 6-channel PCM.
 
+### Mono centre
+
+`AudioShaping(monoCentreStreams:)` plays a mono track from the centre speaker alone, where a cinema played a mono film.
+
+**The problem.** A mono film was mixed for one speaker behind the screen. Discs carry it as 1.0, or as 2.0 with the same sound in both channels (dual mono).
+
+- A 1.0 track keeps CoreAudio's Mono tag, whose up-mix fills the left and right speakers.
+- A dual-mono 2.0 track is ordinary stereo to the output. A soundbar spreads it with its own upmix.
+- Either way the centre speaker, the one made for dialogue, stays silent.
+
+**Which tracks.** The host lists them by container stream index (`TrackInfo.id`), the way it lists matrixed stereo. The engine does not judge whether a stereo track is dual mono.
+
+- A listed track is centred while it plays, if it is mono or the front pair. A two-channel track in another layout plays on the front pair of the 5.1, and the log says so.
+- A track on `matrixSurroundStreams` as well is decoded, not centred.
+- A `maxChannels` cap below 6 or `binaural` turns the centre off.
+- An unlisted track plays as before. A list on its own does not move any other track onto the bridge.
+
+**What comes out.** 5.1 with only the centre carrying sound (`MonoCentre`):
+
+| Source | Centre | Every other channel |
+| --- | --- | --- |
+| 1.0 | The one channel, at its own level | Silent |
+| 2.0 | Half of left plus half of right | Silent |
+
+- **Unity gain.** The centre carries the mono master at the level it was recorded at. Half of each side never sums past the louder side, so nothing clips. The shaping limiter (-1 dBFS) still runs and touches only peaks above -1 dBFS.
+- One speaker playing the sound has about 3 dB less acoustic power than two speakers playing it, so the centre alone sounds a little quieter than the pair did.
+- Half and half rather than one side alone, so a dual-mono transfer whose sides differ slightly (noise, a small delay) keeps both.
+- On the loopback the 5.1 leaves through the bridge like any shaped source: FLAC in `.lossless`, E-AC-3 in `.surroundCompat`. On the software host it leaves as 6-channel PCM, and the route is negotiated for 6 (`ownSourceChannels`).
+
 ### Audio a build has no decoder for
 
 AC-4 (ATSC 3.0 / NextGen TV) and MPEG-H 3D Audio have no decoder in the bundled FFmpeg, and there is nothing to switch on.
