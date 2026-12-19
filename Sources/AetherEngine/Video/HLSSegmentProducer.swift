@@ -1749,6 +1749,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
         )
         self.isLive = isLive
         self.foldsSequentialTimeline = foldsSequentialTimeline
+        // AE#1208: off for live, like the stream-copy fill. A sequential session's `noteTimelineJump`
+        // only covers jumps past `discontinuityThresholdSeconds`, so it fills too.
+        audio?.bridge?.setFillsSourceGaps(!isLive)
         self.liveCurrentSegmentIndex = baseIndex
         self.videoFallbackDurationPts = videoFallbackDurationPts
         self.audioFallbackDurationPts = audioFallbackDurationPts
@@ -4949,6 +4952,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             exitReason = .muxerFailed
                             break readLoop
                         }
+                        // AE#1208: the bridge filled and logged each source gap itself. Upstream hands them to its
+                        // damaged-stretch skip (PR #1175), which this fork does not carry, so they are only drained.
+                        if !isLive { _ = bridge.takeFilledGaps() }
                         continue
                     }
                     if audio.stripAacAdts { Self.stripADTSHeader(packet) }
@@ -5202,6 +5208,20 @@ final class HLSSegmentProducer: @unchecked Sendable {
                            + (span.capped ? ", capped at \(Int(AudioTailPadding.maxFillSeconds))s" : ""),
                            category: .session)
         }
+    }
+
+    /// AE#1208: far above the 1 ms rounding of Matroska timestamps and the odd dropped frame, well below
+    /// a hole. The audio bridge fills a gap in its source from this length on.
+    static let audioHoleThresholdSeconds = 0.25
+
+    /// The stretch between the end of the written audio and the next packet, in `timeBase`, when it is
+    /// long enough to be a hole rather than the jitter of millisecond container timestamps. Capped like
+    /// the tail fill, so a corrupt timestamp cannot ask for hours of silence (AE#1208).
+    static func audioHoleSpan(writtenEnd: Int64, nextDts: Int64, timeBase: AVRational) -> (start: Int64, end: Int64)? {
+        guard timeBase.den > 0, timeBase.num > 0, nextDts > writtenEnd else { return nil }
+        let seconds = Double(nextDts - writtenEnd) * av_q2d(timeBase)
+        guard seconds >= audioHoleThresholdSeconds, seconds <= AudioTailPadding.maxFillSeconds else { return nil }
+        return (writtenEnd, nextDts)
     }
 
     /// The segment a held stream-copy audio packet belongs to: the index recorded when it was read on a

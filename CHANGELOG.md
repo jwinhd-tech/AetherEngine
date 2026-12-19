@@ -46,6 +46,13 @@ the public-API contract.
 
 ### Fixed
 
+- **Re-encoded audio stays with the picture after a gap in the source (AE#1208, reported with a repro by
+  @dlev02).** A TrueHD or DTS-HD MA track goes through the audio bridge, which stamps its output from its own
+  sample count. A gap in the source audio (a damaged stretch, packets the decoder rejected) put the sound ahead
+  of the picture by the gap's length until the next seek: 1.98 s after a 2 s hole in a TrueHD test file.
+  Outside live the bridge now fills such a gap with silence in its own codec, as PR #1175 did for stream-copied audio,
+  and a gap the video lost too counts toward the damaged-stretch skip. From upstream 7.79.0, without the damaged-stretch skip (PR #1175), which this fork does not carry.
+
 - **After a resume or a seek out of the buffer, the clock no longer runs a frame or two behind the picture
   (AE#1211, reported by @samimt55).** The engine checks where AVPlayer put each new run by reading where
   `loadedTimeRanges` begins. That range begins where both tracks have samples, and the first audio packet after

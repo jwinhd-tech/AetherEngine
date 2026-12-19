@@ -808,6 +808,14 @@ Two invariants:
 - **Shared timeline.** On every session start and producer restart, the encoder's PTS counter re-bases onto the (gate-shifted) source PTS of the first packet fed. So bridged audio always shares the video's output timeline, including a `load(startPosition:)` resume that starts mid-file. (A bridge timeline starting at 0 would put the audio a full resume offset away from the video inside the same fragments, and AVPlayer silently discards that.)
 - **Encoder rebuild after EOF.** The EOF tail flush leaves the encoder in FFmpeg's terminal draining state, so the bridge latches that and rebuilds the encoder on the next restart. A VOD pump that still dies with `muxerFailed` gets a bounded producer rebuild instead of stranding the session.
 
+### Gaps in bridged audio (AE#1208)
+
+TrueHD, DTS-HD MA and the other tracks re-encoded to E-AC-3, FLAC or PCM stamp their output from their own sample count, which follows the source only when a run starts. A gap in the source (damage, or packets the decoder rejected) therefore put the sound ahead of the picture by the gap's length until the next seek.
+
+- **Gaps are filled.** Outside live, the bridge fills a gap of a quarter second or more (`HLSSegmentProducer.audioHoleThresholdSeconds`) with silence in its own codec and logs `AE#1208 source gap … filled`. It fills only where the packets themselves jump, so timestamps that drift slowly against the sample count never turn into silence.
+- **Cap.** A gap longer than 30 s is left unfilled (`AudioBridge.maxGapFillSeconds`) and logged.
+- **This fork.** Upstream also hands each filled gap to its damaged-stretch skip (PR #1175), which this fork does not carry, so the producer only drains them.
+
 ### Audio that ends before the picture (AE#847)
 
 AVPlayer ends a muxed HLS item the moment its audio runs out, however much video is left. Seeking again in place does not get past it. Measured on a 60 s HEVC track over 35 s of AC-3, both from the engine's loopback and from a plain ffmpeg fMP4 playlist. A gap in the audio is harmless: with audio at 0-35 s and 59-60 s the same item plays to 59.99 s, also when started inside the gap.
