@@ -46,6 +46,13 @@ the public-API contract.
 
 ### Fixed
 
+- **An HD SDR stream that tags BT.709 but no transfer no longer plays too bright on the native route (AE#1263, reported by @raleesound).**
+  x264 Blu-ray encodes often declare BT.709 primaries and matrix and leave the transfer out. The init segment
+  carried no curve, AVPlayer chose its own, and QuickTime drew the same frame at median luma 117 instead of 105,
+  with more highlights clipped. The demuxer now fills in the curve of the declared system (BT.709, or BT.601 for
+  EBU and SMPTE-C), so AVPlayer reports `transfer=ITU_R_709_2` where it read nil. See
+  [Formats › HDR routing](docs/formats.md#hdr-routing). From upstream 7.83.0, next to this fork's own untagged SD reading.
+
 - **A seek or resume in the first half second of a segment no longer leaves the clock up to 0.5 s behind
   the picture (AE#1247).** After an exact seek AVPlayer first reports the loaded range as starting at the seek
   target, and only later, sometimes never, fills it in down to the segment's start. The placement check took

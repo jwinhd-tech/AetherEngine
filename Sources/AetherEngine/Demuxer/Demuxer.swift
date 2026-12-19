@@ -849,6 +849,7 @@ public final class Demuxer: @unchecked Sendable {
         promoteAlternativeTransferHLG()
         applyUntaggedVideoColor()
         applyStandardDefinitionColor()
+        applyStandardGamutTransfer()
     }
 
     /// Open a custom `IOReader` source. `formatHint` disambiguates probing when
@@ -1229,6 +1230,7 @@ public final class Demuxer: @unchecked Sendable {
         promoteAlternativeTransferHLG()
         applyUntaggedVideoColor()
         applyStandardDefinitionColor()
+        applyStandardGamutTransfer()
     }
 
     /// AE#585: bracket the host's bounded index pass (the cue prewarm and the cursor reset that
@@ -2100,6 +2102,33 @@ public final class Demuxer: @unchecked Sendable {
         EngineLog.emit(
             "[Demuxer] stream=\(index): untagged SD video (\(reading.width)x\(reading.height)) shown as BT.601 "
             + "(\(system))", category: .demux)
+    }
+
+    /// AE#1263: a stream that names a standard system for its primaries or matrix and leaves the
+    /// transfer out gets the system's curve (`ColorDescription.standardGamutTransferGuess`). Only the
+    /// transfer is written, into `codecpar` like the SD guess above, so the muxer's `colr` hands AVPlayer
+    /// a curve and every other route reads the same tag. Runs after the SD guess and the HLG check.
+    private func applyStandardGamutTransfer() {
+        guard !openProfile.skipStreamInfo else { return }
+        let index = videoStreamIndex
+        guard let guess = withStream(at: index, { stream -> ColorDescription? in
+            guard stream.pointee.discard != AVDISCARD_ALL, let par = stream.pointee.codecpar,
+                  !Self.isRGBPixelFormat(par.pointee.format),
+                  AetherEngine.dvConfig(stream: stream) == nil else { return nil }
+            return ColorDescription.standardGamutTransferGuess(for: ColorDescription(codecpar: par))
+        }) ?? nil else { return }
+        _ = withStream(at: index) { stream in
+            stream.pointee.codecpar?.pointee.color_trc = guess.transfer
+        }
+        let curve = guess.transfer == AVCOL_TRC_BT709 ? "BT.709" : "BT.601"
+        EngineLog.emit("[Demuxer] AE#1263 stream=\(index): no transfer declared, read with the \(curve) curve "
+                       + "of its declared system", category: .demux)
+    }
+
+    /// Packed or planar RGB, where a YCbCr matrix means nothing. An unknown format is not RGB.
+    static func isRGBPixelFormat(_ format: Int32) -> Bool {
+        guard format >= 0, let desc = av_pix_fmt_desc_get(AVPixelFormat(rawValue: format)) else { return false }
+        return desc.pointee.flags & UInt64(AV_PIX_FMT_FLAG_RGB) != 0
     }
 
     /// Whether one of the first video packets holds an unspec62 NAL, the Dolby Vision RPU. Same budget
