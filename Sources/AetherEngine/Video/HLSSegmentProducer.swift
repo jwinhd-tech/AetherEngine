@@ -2605,7 +2605,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         stagingPath: path,
                         byteCount: bytesWritten,
                         videoReach: takeVideoReach(forSegmentIndex: currentMuxerSegmentIndex),
-                        lineage: takeLineage())
+                        lineage: takeLineage(audioLeadIn: muxer.lastCutAudioLeadInSeconds))
             // AE#286: per-epoch head. cache.highestStoredIndex is monotonic across restarts and would
             // credit this pump with the previous epoch's production.
             pumpEpochHighestStored = max(pumpEpochHighestStored, currentMuxerSegmentIndex)
@@ -2746,10 +2746,12 @@ final class HLSSegmentProducer: @unchecked Sendable {
 
     /// AE#1109: the lineage of the segment being adopted. The first one this producer adopts opened
     /// its epoch.
-    private func takeLineage() -> SegmentLineage? {
+    private func takeLineage(audioLeadIn: Double) -> SegmentLineage? {
         let opensEpoch = !adoptedFirstSegment
         adoptedFirstSegment = true
-        return writtenAxis.map { SegmentLineage(axis: $0, opensEpoch: opensEpoch) }
+        return writtenAxis.map {
+            SegmentLineage(axis: $0, opensEpoch: opensEpoch, audioLeadInSeconds: audioLeadIn)
+        }
     }
 
     /// AE#1109: how far a kept run has to reach past the pump's head before the pump stops in front
@@ -2959,7 +2961,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
             cache.adopt(index: idx, stagingPath: result.path,
                         byteCount: result.bytesWritten,
                         videoReach: takeVideoReach(forSegmentIndex: idx),
-                        lineage: takeLineage())
+                        lineage: takeLineage(audioLeadIn: muxer.lastCutAudioLeadInSeconds))
             if isLive {
                 reportLiveSegmentFinalized(index: idx, nextIndex: nil)
             } else if onSequentialSegmentFinalized != nil {

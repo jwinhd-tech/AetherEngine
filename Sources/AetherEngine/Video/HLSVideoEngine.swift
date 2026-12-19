@@ -745,7 +745,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// nothing to conclude from an empty buffer. The serial is what keeps an OLD answer for the same
     /// index (a segment served once, seeked back to, and requested again) from answering for a
     /// request still in flight.
-    private var segmentDeliveryByIndex: [Int: (serial: Int, delivered: Bool)] = [:]
+    private var segmentDeliveryByIndex: [Int: (serial: Int, delivered: Bool, audioLeadIn: Double?)] = [:]
     private var segmentDeliverySerial = 0
     /// AE#418 round 3: the placement this session last published an axis for, so the prediction can be
     /// checked against where AVPlayer actually put those bytes.
@@ -2713,7 +2713,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
         let manifestCodecs = audioHLSCodecs.map { "\(primaryCodecs),\($0)" } ?? primaryCodecs
         // AE#418: a segment AVPlayer places is what moves the axis it reads.
         var segmentPlacedHandler: (@Sendable (Int) -> Void)?
-        var segmentServedHandler: (@Sendable (Int, Bool) -> Void)?
+        var segmentServedHandler: (@Sendable (Int, Bool, Double?) -> Void)?
         if !isLiveSession {
             segmentPlacedHandler = { [weak self] idx in
                 guard let self else { return }
@@ -2721,8 +2721,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
             }
             // AE#418 round 7: a placement is a request that was ANSWERED, and an empty buffer says
             // nothing while the answer is outstanding.
-            segmentServedHandler = { [weak self] idx, delivered in
-                self?.recordSegmentDelivery(index: idx, delivered: delivered)
+            segmentServedHandler = { [weak self] idx, delivered, audioLeadIn in
+                self?.recordSegmentDelivery(index: idx, delivered: delivered, audioLeadIn: audioLeadIn)
             }
         }
         let prov = VideoSegmentProvider(
@@ -4447,6 +4447,19 @@ public final class HLSVideoEngine: @unchecked Sendable {
         }
     }
 
+    /// AE#1211: how late the segment last served at `index` starts its audio against its picture, 0
+    /// when none was served there. Kept for every segment, not only an epoch's first: a run AVPlayer
+    /// rebuilds at a segment cut inside a running epoch opens on audio routed by its own timestamp,
+    /// up to one packet past the boundary. Taken when the bytes were served, so it describes what
+    /// AVPlayer holds even if the cache re-adopts or evicts that index before the reading.
+    private func audioLeadIn(atSegment index: Int) -> Double {
+        anchorShiftLock.lock()
+        let leadIn = segmentDeliveryByIndex[index]?.audioLeadIn
+        anchorShiftLock.unlock()
+        guard let leadIn, leadIn.isFinite else { return 0 }
+        return max(0, leadIn)
+    }
+
     /// AE#418 round 2: AVPlayer put the segment at `index` into its timeline, so whatever that
     /// segment carries below its advertised start moves the axis by that much.
     ///
@@ -4720,11 +4733,15 @@ public final class HLSVideoEngine: @unchecked Sendable {
         openingSegmentStart: Double,
         worth: Double,
         assumedBase: Double,
-        standingAxis: Double
+        standingAxis: Double,
+        openingAudioLeadIn: Double = 0
     ) -> (axis: Double, runStart: Double)? {
-        guard let holding = ranges.first(where: {
+        guard let held = ranges.first(where: {
             $0.0.isFinite && $0.1.isFinite && $0.0 <= landingItemSeconds && landingItemSeconds <= $0.1
         }) else { return nil }
+        // AE#1211: where the picture of the run begins, which is the held start less the time its
+        // opening segment's audio starts late.
+        let holding = (held.0 - openingAudioLeadIn, held.1)
         let predicted = seamItemSeconds(advertisedStart: openingSegmentStart, currentShift: assumedBase)
         // Round 7's two admissible answers, asked at a landing instead of at a placement: a run opens
         // where the timeline this session knows would put this segment, or at the segment's own
@@ -4773,7 +4790,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
             landingItemSeconds: landingItemSeconds, ranges: ranges,
             openingSegmentStart: advertisedStart, worth: openingSourceShift,
             assumedBase: Self.placementBase(offset: standingOffset, displacement: displacement),
-            standingAxis: standing)
+            standingAxis: standing,
+            openingAudioLeadIn: audioLeadIn(atSegment: opening))
         else { return false }
         EngineLog.emit(
             "[HLSVideoEngine] #481 the run holding the landing at item "
@@ -4827,8 +4845,16 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// AVPlayer puts a placed segment's first sample at its advertised start read through the axis the
     /// timeline already carries, so that one subtraction inverts the placement: the reading is the base
     /// it composed onto, whatever this side assumed.
-    static func measuredPlacementBase(advertisedStart: Double, observedItemStart: Double) -> Double {
-        return advertisedStart - observedItemStart
+    ///
+    /// AE#1211: `observedItemStart` is where AVPlayer holds BOTH tracks from, and an epoch whose first
+    /// audio packet presents after its first video frame has its run reported that much late while
+    /// the picture sits exactly on the seam. Read as a displacement, 57 ms of FLAC lead-in put the
+    /// clock 57 ms behind the picture for the rest of the stretch and taught the next composition the
+    /// same distance. The lead-in comes off before the subtraction.
+    static func measuredPlacementBase(
+        advertisedStart: Double, observedItemStart: Double, audioLeadIn: Double = 0
+    ) -> Double {
+        return advertisedStart - (observedItemStart - audioLeadIn)
     }
 
     /// AE#418 round 7: the run AVPlayer opened for THIS placement, identified by where it begins.
@@ -4908,10 +4934,12 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// the next placement composed on top of it. Six such confirmations walked the error from 0.000 to
     /// 0.290 s, at which point the same check refused every reading for the rest of the session.
     static func placementReading(
-        advertisedStart: Double, worth: Double, assumedBase: Double, observedItemStart: Double
+        advertisedStart: Double, worth: Double, assumedBase: Double, observedItemStart: Double,
+        audioLeadIn: Double = 0
     ) -> PlacementReading? {
         let base = measuredPlacementBase(
-            advertisedStart: advertisedStart, observedItemStart: observedItemStart)
+            advertisedStart: advertisedStart, observedItemStart: observedItemStart,
+            audioLeadIn: audioLeadIn)
         guard base.isFinite else { return nil }
         return PlacementReading(
             base: base, axis: base + worth, seam: advertisedStart - base, residual: base - assumedBase)
@@ -4950,6 +4978,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
         lastPublishedPlacement = nil
         anchorShiftLock.unlock()
         guard let placement else { return }
+        let audioLeadIn = audioLeadIn(atSegment: placement.index)
         // PR #533 round 2: one worth, whichever timeline this was read off. A placement's bytes map
         // item time onto the source with the normalization they carry plus what their gate backed
         // off, and that is true of the run AVPlayer opened for them and of one it rebuilt; what the
@@ -4957,7 +4986,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
         // composition still worked in axis terms, where an AE#412 re-cut is worth nothing.
         guard let reading = Self.placementReading(
                 advertisedStart: placement.advertisedStart, worth: placement.worth,
-                assumedBase: placement.assumedBase, observedItemStart: observedItemStart)
+                assumedBase: placement.assumedBase, observedItemStart: observedItemStart,
+                audioLeadIn: audioLeadIn)
         else { return }
         // Round 7: only the run this placement opened says anything about where a placement sits. A
         // timeline AVPlayer rebuilt puts the segment on a base that is a statement about the rebuild,
@@ -4977,12 +5007,14 @@ public final class HLSVideoEngine: @unchecked Sendable {
         // measures the same base and arrives at a different axis, and asking the residual would call
         // that a confirmation and publish nothing.
         let composedAxis = placement.assumedBase + placement.worth
+        let leadInClause = audioLeadIn > 0
+            ? " (audio from \(String(format: "%.3f", audioLeadIn))s after the picture)" : ""
         guard abs(reading.axis - composedAxis) > Self.axisRepublishEpsilonSeconds else {
             // Said out loud, because a check that only speaks when it disagrees cannot be told from one
             // that never ran. This is the line that says the axis is measured on this session.
             EngineLog.emit(
                 "[HLSVideoEngine] #418 seg\(placement.index) placement confirmed: AVPlayer holds it "
-                + "from item \(String(format: "%.3f", observedItemStart))s, base "
+                + "from item \(String(format: "%.3f", observedItemStart))s\(leadInClause), base "
                 + "\(String(format: "%.3f", reading.base))s as published; \(teaching.clause)",
                 category: .session
             )
@@ -4991,7 +5023,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
         EngineLog.emit(
             "[HLSVideoEngine] #418 seg\(placement.index) placed on base \(String(format: "%.3f", reading.base))s, "
             + "not \(String(format: "%.3f", placement.assumedBase))s (AVPlayer holds it from item "
-            + "\(String(format: "%.3f", observedItemStart))s, clock \(String(format: "%.3f", itemClock))s, "
+            + "\(String(format: "%.3f", observedItemStart))s\(leadInClause), clock \(String(format: "%.3f", itemClock))s, "
             + "residual \(String(format: "%+.3f", reading.residual))s): axis "
             + "\(String(format: "%.3f", composedAxis))s -> "
             + "\(String(format: "%.3f", reading.axis))s; \(teaching.clause)",
@@ -5118,7 +5150,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// AE#418 round 7: what the local server made of the request this placement was counted from. A
     /// placement is a request that was ANSWERED, and a buffer that holds nothing says nothing while
     /// the answer is still outstanding.
-    func recordSegmentDelivery(index: Int, delivered: Bool) {
+    func recordSegmentDelivery(index: Int, delivered: Bool, audioLeadIn: Double? = nil) {
         guard !isLiveSession else { return }
         anchorShiftLock.lock()
         segmentDeliverySerial += 1
@@ -5127,7 +5159,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
             // checked within seconds of its own request.
             segmentDeliveryByIndex = segmentDeliveryByIndex.filter { abs($0.key - index) <= 64 }
         }
-        segmentDeliveryByIndex[index] = (segmentDeliverySerial, delivered)
+        segmentDeliveryByIndex[index] = (segmentDeliverySerial, delivered, audioLeadIn)
         if delivered, firstDeliveredIndexSinceSeek == nil { firstDeliveredIndexSinceSeek = index }
         anchorShiftLock.unlock()
     }
@@ -5151,9 +5183,13 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// assumed, and through no base at all for a timeline AVPlayer rebuilt.
     var pendingPlacement: (seam: Double, rawSeam: Double)? {
         anchorShiftLock.lock()
-        defer { anchorShiftLock.unlock() }
-        guard let placement = lastPublishedPlacement else { return nil }
-        return (placement.advertisedStart - placement.assumedBase, placement.advertisedStart)
+        let placement = lastPublishedPlacement
+        anchorShiftLock.unlock()
+        guard let placement else { return nil }
+        // AE#1211: the run opens where both tracks have samples, which is this much past the seam.
+        let leadIn = audioLeadIn(atSegment: placement.index)
+        return (placement.advertisedStart - placement.assumedBase + leadIn,
+                placement.advertisedStart + leadIn)
     }
 
     /// Whether a placement is waiting to be measured. Nothing to verify means nothing to sample for.
