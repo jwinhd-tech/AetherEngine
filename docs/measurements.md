@@ -879,6 +879,23 @@ There is no other tick budget (#941 round 3). Ticks once ran on wall time and ex
 - **A film's matrixed track** (Basic Instinct, FLAC 2.0 24-bit, three 30 s windows): port against model -121, -113 and -104 dB. The share of the decoded energy in the surround was 19% in a scored scene and 4% and 0% in two dialogue scenes, where the centre carried 85% and 98%.
 - **Cost.** 25 to 34 times real time on one core of a 2.1 GHz Xeon at 48 kHz, so about 3%; 7 times at 192 kHz. Under callgrind 39% of the instructions are the FFT (three 2048-point complex transforms per 512-sample hop) and most of the rest the per-bin steering. The FFT is plain Swift rather than vDSP so the code that was measured is the code that ships.
 
+### ES matrix decode (2026-12-18)
+
+`EsMatrixDecoder` runs `MatrixSurroundDecoder` with no surround band on a 5.1's surround pair. Synthetic 5.1 at 48 kHz, sines at a quarter of full scale, fed in chunks of 1 to 4,000 frames:
+
+| Input in the surround pair | Sides | Back pair |
+| --- | --- | --- |
+| A back centre alone (-3 dB in each surround, in phase) | Silent | -3.0 dB in each |
+| Left surround alone | 0.0 dB on the left, -146 dB on the right | Silent |
+| Both surrounds in opposite phase | 0.0 dB in each | Silent |
+| A back centre and a left surround together | 0.0 dB on the left, -82 dB on the right | -3.0 dB in each |
+| Independent noise in each | 35% of the input power on each side | 26% of the input power, total -0.2 dB |
+
+- **Timing.** A click in both surrounds lands on its own sample in the back pair, and a front click on its own sample in the front. Every input frame comes out once with its own pts.
+- **Front channels.** Front left, right, centre and the LFE leave sample for sample as they came in.
+- **Films.** The surround pair of three DTS-ES Matrix tracks (Star Wars Episode I's theatrical DTS ES mix, Fight Club, A.I. Artificial Intelligence), 30 s at a quarter, half and three quarters of each film. The back pair took 23% to 34%, 33% to 35% and 25% to 44% of the decoded surround energy; the decoded pair stayed within 0.5 dB of the input's power, and no peak rose.
+- **Cost.** 45 times real time on one core of a 2.3 GHz Xeon at 48 kHz, so about 2%: one decoder of the matrix surround decode's size.
+
 ### 70mm six-track fold (2026-12-08)
 
 The fold's trim (`AudioShaping.sixTrackFoldTrimDB`, -6 dB) comes from the loudest 70mm six-track in the library it was written for. Both films were decoded in full (DTS-HD MA 6.0, 16-bit, ffmpeg 4.4) and folded with the fold's matrix before any trim. Levels are sample peaks of the louder of the folded left, right and centre.

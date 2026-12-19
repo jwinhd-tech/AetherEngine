@@ -182,6 +182,7 @@ final class AudioPlaybackHost {
         listedShapingApplied = aDec.shaping.decodesMatrix(forSourceChannels: sourceChannels)
             || aDec.shaping.foldsSixTrack(forSourceChannels: sourceChannels)
             || aDec.shaping.centresMono(forSourceChannels: sourceChannels)
+            || aDec.shaping.decodesEsMatrix(forSourceChannels: sourceChannels)
         aDec.normalizationGainDB = normalizationGainDB
         try aDec.open(stream: aStream)
         self.audioDecoder = aDec
@@ -378,8 +379,8 @@ final class AudioPlaybackHost {
     var audioShaping = AudioShaping()
 
     /// What the engine reports as applied (AE#923): every setting acts on this host's PCM, except the
-    /// matrix surround and six-track fold lists, which count only when they name the track this
-    /// session plays.
+    /// per-track lists (matrix surround, six-track fold, mono centre, ES matrix), which count only when
+    /// they name the track this session plays.
     var audioShapingApplied: Bool { audioShaping.shapesBeyondMatrix || listedShapingApplied }
     private var listedShapingApplied = false
 

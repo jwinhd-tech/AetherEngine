@@ -21,6 +21,11 @@ import Foundation
 /// (`surroundDelaySeconds`), split -3 dB into each rear of a pair, and the LFE silent (35 mm Dolby
 /// Stereo has none). A `Layout` with one surround output takes it at full level.
 ///
+/// With no surround band (`surroundBand` nil) there is no surround leg at all: what is steered to it
+/// goes back to left and right as it sat in Lt/Rt at every frequency, so the decoder is a 3:2
+/// left-centre-right decoder and its surround output stays silent. That is what `EsMatrixDecoder` runs
+/// on a 5.1's surround pair to take a matrixed back centre back out.
+///
 /// **Timing.** The STFT delays its content by `latency` samples. The decoder drops that priming and
 /// carries the caller's timestamps itself, so output sample k is input sample k and carries that
 /// sample's pts, and `drain` pushes the held tail out. Same contract as `AudioShapingGraph`.
@@ -81,6 +86,8 @@ public final class MatrixSurroundDecoder {
     public let layout: Layout
     /// Content delay of the STFT, in samples; the decoder takes it back out of the timeline.
     public let latency: Int
+    /// The band the surround keeps; nil when it keeps none (a left-centre-right decode).
+    public let surroundBand: ClosedRange<Double>?
     let fftSize: Int
     let hop: Int
     let surroundDelay: Int
@@ -135,9 +142,12 @@ public final class MatrixSurroundDecoder {
     var hasEnded: Bool { ended }
 
     /// nil for a rate the decoder does not take (below 8 kHz or above 384 kHz) or an invalid layout.
-    /// `surroundDelaySeconds` is clamped to 0...0.1; 0 leaves the surround undelayed.
+    /// `surroundDelaySeconds` is clamped to 0...0.1; 0 leaves the surround undelayed. `surroundBand` is the
+    /// band the surround keeps (`surroundBandHz` by default); nil keeps none, so everything steered to the
+    /// surround goes back to left and right (a band that is not positive and rising counts as nil).
     public init?(sampleRate: Int, layout: Layout = .fivePointOne,
-                 surroundDelaySeconds delay: Double = MatrixSurroundDecoder.surroundDelaySeconds) {
+                 surroundDelaySeconds delay: Double = MatrixSurroundDecoder.surroundDelaySeconds,
+                 surroundBand: ClosedRange<Double>? = MatrixSurroundDecoder.surroundBandHz) {
         guard sampleRate >= 8000, sampleRate <= 384_000, layout.isValid else { return nil }
         self.sampleRate = sampleRate
         self.layout = layout
@@ -158,14 +168,18 @@ public final class MatrixSurroundDecoder {
 
         surroundWeight = .allocate(capacity: n / 2 + 1)
         surroundFold = .allocate(capacity: n / 2 + 1)
-        let lo = Self.surroundBandHz.lowerBound, hi = Self.surroundBandHz.upperBound
+        let band = surroundBand.flatMap { b in
+            b.lowerBound.isFinite && b.upperBound.isFinite && b.lowerBound > 0 && b.upperBound > b.lowerBound ? b : nil
+        }
+        self.surroundBand = band
         func raisedCosine(_ x: Double, _ a: Double, _ b: Double) -> Double {
             let t = min(max((x - a) / (b - a), 0), 1)
             return 0.5 - 0.5 * cos(Double.pi * t)
         }
         for k in 0...(n / 2) {
             let f = Double(k) * Double(sampleRate) / Double(n)
-            let w = raisedCosine(f, 0.6 * lo, lo) * (1 - raisedCosine(f, hi, 1.3 * hi))
+            let w = band.map { raisedCosine(f, 0.6 * $0.lowerBound, $0.lowerBound)
+                * (1 - raisedCosine(f, $0.upperBound, 1.3 * $0.upperBound)) } ?? 0
             surroundWeight[k] = w
             surroundFold[k] = max(0, 1 - w * w).squareRoot()
         }

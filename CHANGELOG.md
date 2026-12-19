@@ -30,6 +30,13 @@ the public-API contract.
   tracks; a listed mono or front-pair track leaves as 5.1 with the whole mix in the centre at unity gain
   (a 2.0 track's sides averaged) and every other channel silent. The matrix is `MonoCentre`. A track on
   the matrix surround list is decoded instead; an unlisted track plays as before.
+- **A DTS-ES Matrix or Dolby Digital EX track can play its back channel from behind
+  (`AudioShaping.esMatrixStreams`).** These 5.1 tracks fold a back centre into both surrounds, so without
+  an ES or EX decoder it played from both surround speakers, beside the listener. A host can now list such
+  tracks; a listed 5.1 has what its surrounds share taken back out (`EsMatrixDecoder`, the matrix surround
+  decoder with no surround band) and leaves as 7.1: fronts and LFE untouched, the decoded surrounds on the
+  side pair, the back centre at -3 dB in each back channel. `MatrixSurroundDecoder` takes a `surroundBand`
+  (nil for no surround) for it. An unlisted track plays as before.
 - **Untagged SD shows as BT.601 (branch `exact-heights`).** A picture narrower than 1280 and no taller
   than 576 lines that declares neither primaries nor matrix was shown as BT.709, the HD reading. It now
   gets the BT.601 matrix with SMPTE-C (up to 486 lines) or EBU primaries, as DVDs are made, on both routes:

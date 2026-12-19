@@ -817,7 +817,7 @@ AVPlayer ends a muxed HLS item the moment its audio runs out, however much video
 
 ### Audio shaping
 
-`LoadOptions.audioShaping` / `setAudioShaping(_:)` (AE#923) shape the decoded PCM before it is re-encoded (loopback) or rendered (software host, FFmpeg audio-only host). Eight settings, in any combination:
+`LoadOptions.audioShaping` / `setAudioShaping(_:)` (AE#923) shape the decoded PCM before it is re-encoded (loopback) or rendered (software host, FFmpeg audio-only host). Ten settings, in any combination:
 
 | Setting | Field | What it does |
 | --- | --- | --- |
@@ -829,6 +829,8 @@ AVPlayer ends a muxed HLS item the moment its audio runs out, however much video
 | Binaural | `binaural` | Renders surround and heights to stereo for headphones |
 | Matrix surround decode | `matrixSurroundStreams` | Decodes the listed Dolby Stereo / Dolby Surround tracks into 5.1 |
 | 70mm six-track fold | `sixTrackFoldStreams` | Puts the listed 70mm tracks' left-centre and right-centre back on the screen |
+| Mono centre | `monoCentreStreams` | Plays the listed mono tracks from the centre speaker alone |
+| ES matrix decode | `esMatrixStreams` | Takes the back channel of the listed DTS-ES Matrix and Dolby Digital EX tracks out of the surrounds, as 7.1 |
 
 **Channel cap (`maxChannels`).** The source is folded to at most that many channels with libswresample's own downmix (centre and surrounds at -3 dB, LFE dropped), the same fold the route would otherwise make. A cap decides the bridge encoder as a source with that many channels would, so a 5.1 source capped to stereo is FLAC, not stereo E-AC-3. A source is never upmixed.
 
@@ -1011,6 +1013,37 @@ The window is 2048 points at 48 kHz (4096 at 96 kHz, 8192 above 100 kHz), so abo
 - One speaker playing the sound has about 3 dB less acoustic power than two speakers playing it, so the centre alone sounds a little quieter than the pair did.
 - Half and half rather than one side alone, so a dual-mono transfer whose sides differ slightly (noise, a small delay) keeps both.
 - On the loopback the 5.1 leaves through the bridge like any shaped source: FLAC in `.lossless`, E-AC-3 in `.surroundCompat`. On the software host it leaves as 6-channel PCM, and the route is negotiated for 6 (`ownSourceChannels`).
+
+### ES matrix decode
+
+`AudioShaping(esMatrixStreams:)` takes the back channel of a DTS-ES Matrix or Dolby Digital EX track out of its surrounds and plays the track as 7.1.
+
+**The problem.** These 5.1 tracks carry a sixth channel, a back centre, folded into both surrounds at -3 dB and in phase. An AV receiver with an ES or EX decoder takes it back out. Every other player plays the 5.1 as it is, so the back channel comes from both surround speakers, beside the listener instead of behind.
+
+**Which tracks.** The host lists them by container stream index (`TrackInfo.id`), the way it lists matrixed stereo. The engine does not guess: a 5.1 that is neither can still carry the same sound in both surrounds, and only the host knows the track's title.
+
+- A listed track is decoded while it plays, if it has front left, right, centre, an LFE and a surround pair. Any other six-channel layout leaves as 7.1 by libswresample's own map, undecoded, and the log says so.
+- A track on `sixTrackFoldStreams` as well is folded, not decoded.
+- A `maxChannels` cap below 8 or `binaural` turns the decode off. Folded back to 5.1, the back channel would sit in the surrounds again.
+- An unlisted track plays as before. A list on its own does not move any other track onto the bridge.
+
+**What comes out.** 7.1 (`EsMatrixDecoder`):
+
+| Output | Content |
+| --- | --- |
+| Front left, right, centre and LFE | The source's own, untouched |
+| Side pair | The decoded left and right surrounds |
+| Back pair | The back centre, -3 dB in each |
+
+- **How it decodes.** The surround pair is the same 3:2 matrix as the front of a Dolby Stereo track, so it runs through `MatrixSurroundDecoder` with no surround leg (`surroundBand: nil`). What both surrounds share comes out as the back centre. What one of them carries alone stays on its side. What they carry in opposite phase goes back to the sides as it sat.
+- **Timing.** The front channels wait for the decoded pair, so each frame leaves whole. The STFT latency (1536 samples at 48 kHz) is taken back out of the timeline, as in the matrix surround decode.
+- On the loopback the 7.1 leaves as FLAC in `.lossless`. `.surroundCompat` encodes E-AC-3, which stops at 6 channels, so there the track leaves as 5.1, undecoded. On the software host it leaves as 8-channel PCM, and the route is negotiated for 8 (`ownSourceChannels`).
+
+**Measured** (2026-12-18, see [measurements › ES matrix decode](measurements.md#es-matrix-decode-2026-12-18)):
+
+- A back centre alone comes out of the back pair at -3 dB in each, with nothing in the sides.
+- A surround alone stays on its side, more than 140 dB above the other three.
+- Three films' DTS-ES Matrix tracks put 23% to 44% of their surround sound in the back pair, and the decoded pair kept its power within 0.5 dB.
 
 ### Audio a build has no decoder for
 

@@ -27,6 +27,11 @@ import AetherLibswresample
 /// the graph and the output carry, and its own latency never reaches the timeline. It needs the graph
 /// too: without one the resampler maps the stereo onto the front pair of the 5.1.
 ///
+/// The ES matrix decode (`AudioShaping.esMatrixStreams`) is the same arrangement one size up: the
+/// resampler writes the source's own 5.1, `EsMatrixDecoder` turns it into the 7.1 the graph and the output
+/// carry (the back centre out of the surround pair), and without a graph the resampler maps the 5.1 onto
+/// the 7.1 undecoded.
+///
 /// Not thread safe: the owner serialises every call under its own lock, as for the graph.
 final class AudioShapingStage {
 
@@ -44,6 +49,10 @@ final class AudioShapingStage {
     private var mismatchLogged = false
     /// The matrix surround decoder for a listed stereo source going out as 5.1; nil otherwise.
     private(set) var matrixDecoder: MatrixSurroundDecoder?
+    /// The ES matrix decoder for a listed 5.1 source going out as 7.1; nil otherwise.
+    private(set) var esDecoder: EsMatrixDecoder?
+    /// Whether the log already said a listed ES source is no 5.1, so a format change does not repeat it.
+    private var esLayoutRefusalLogged = false
 
     init(shaping: AudioShaping, outputFormat: AVSampleFormat) {
         self.shaping = shaping.clamped
@@ -58,16 +67,22 @@ final class AudioShapingStage {
     var hasGraph: Bool { graph != nil }
 
     /// The layout the owner's resampler writes for a source of `source` shaped into `output`: the
-    /// source's own speakers when they go binaural, otherwise `output`. A source whose channels name
-    /// no speaker the mixer knows is folded to 7.1 first. Only a renderer built for that bed gives
-    /// anything but `output`, so an owner may call this whether or not it shapes, and a mixer that
-    /// refused the bed means a plain fold. Call it after `configure`, which builds the renderer.
+    /// source's own speakers when they go binaural or through the ES matrix decode, the stereo the matrix
+    /// surround decode takes, otherwise `output`. A source whose channels name no speaker the mixer knows
+    /// is folded to 7.1 first. Only a renderer or a decoder built for that source gives anything but
+    /// `output`, so an owner may call this whether or not it shapes, and a mixer that refused the bed
+    /// means a plain fold. Call it after `configure`, which builds the renderer and the decoders.
     func resamplerLayout(source: UnsafePointer<AVChannelLayout>, output: UnsafePointer<AVChannelLayout>,
                          into layout: inout AVChannelLayout) {
         if let decoder = matrixDecoder, Self.decodesMatrix(shaping: shaping, source: source, output: output),
            Self.matrixLayout(for: output) == decoder.layout {
             av_channel_layout_uninit(&layout)
             av_channel_layout_default(&layout, 2)
+            return
+        }
+        if let decoder = esDecoder, Self.decodesEsMatrix(shaping: shaping, source: source, output: output),
+           Self.esLayout(source: source, output: output) == decoder.layout {
+            Self.resolve(source, into: &layout)
             return
         }
         wantedBed(source: source, output: output, into: &layout)
@@ -195,11 +210,94 @@ final class AudioShapingStage {
     }
 
     /// The decoder's held samples into `graph`, for a drain: what is in its overlap-add belongs to
-    /// the format it was built for.
+    /// the format it was built for. The ES matrix decoder's too.
     private func drainMatrixDecoder(into graph: AudioShapingGraph, emit: Emit) {
         matrixDecoder?.drain { out, count, pts in
             graph.process(out, frames: count, pts: pts, emit: emit)
         }
+        esDecoder?.drain { out, count, pts in
+            graph.process(out, frames: count, pts: pts, emit: emit)
+        }
+    }
+
+    /// `layout` as a resampler reads it: an unspecified order in the default order for its count.
+    static func resolve(_ layout: UnsafePointer<AVChannelLayout>, into out: inout AVChannelLayout) {
+        av_channel_layout_uninit(&out)
+        if layout.pointee.order == AV_CHANNEL_ORDER_UNSPEC {
+            av_channel_layout_default(&out, layout.pointee.nb_channels)
+        } else {
+            av_channel_layout_copy(&out, layout)
+        }
+    }
+
+    /// Whether a source goes through the ES matrix decode into this output: listed and six channels
+    /// (`AudioShaping.decodesEsMatrix`), into the 7.1 the owner sized for it.
+    static func decodesEsMatrix(shaping: AudioShaping, source: UnsafePointer<AVChannelLayout>,
+                                output: UnsafePointer<AVChannelLayout>) -> Bool {
+        shaping.decodesEsMatrix(forSourceChannels: source.pointee.nb_channels)
+            && output.pointee.nb_channels == AudioShaping.esMatrixDecodedChannels
+    }
+
+    /// Where the ES decoder's channels sit: in `source`, its front left, right and centre, the LFE and its
+    /// side pair or else its back pair; in `output`, the front three, the LFE, the side pair and the back
+    /// pair. nil when either lacks one of them (a 6.0 has no LFE, so it is no ES source).
+    static func esLayout(source: UnsafePointer<AVChannelLayout>,
+                         output: UnsafePointer<AVChannelLayout>) -> EsMatrixDecoder.Layout? {
+        var input = AVChannelLayout(), out = AVChannelLayout()
+        defer { av_channel_layout_uninit(&input); av_channel_layout_uninit(&out) }
+        resolve(source, into: &input)
+        resolve(output, into: &out)
+        func indices(_ layout: inout AVChannelLayout, _ channels: [AVChannel]) -> [Int]? {
+            var found: [Int] = []
+            for channel in channels {
+                let i = av_channel_layout_index_from_channel(&layout, channel)
+                guard i >= 0 else { return nil }
+                found.append(Int(i))
+            }
+            return found
+        }
+        let front = [AV_CHAN_FRONT_LEFT, AV_CHAN_FRONT_RIGHT, AV_CHAN_FRONT_CENTER, AV_CHAN_LOW_FREQUENCY]
+        let sidePair = indices(&input, front + [AV_CHAN_SIDE_LEFT, AV_CHAN_SIDE_RIGHT])
+        let backPair = sidePair == nil ? indices(&input, front + [AV_CHAN_BACK_LEFT, AV_CHAN_BACK_RIGHT]) : nil
+        guard let sourceChannels = sidePair ?? backPair,
+              let outputChannels = indices(&out, front + [AV_CHAN_SIDE_LEFT, AV_CHAN_SIDE_RIGHT,
+                                                          AV_CHAN_BACK_LEFT, AV_CHAN_BACK_RIGHT]) else { return nil }
+        let layout = EsMatrixDecoder.Layout(inputChannels: Int(input.nb_channels), input: sourceChannels,
+                                            outputChannels: Int(out.nb_channels), output: outputChannels)
+        return layout.isValid ? layout : nil
+    }
+
+    /// Builds, keeps or drops the ES matrix decoder so it matches the source and output now configured.
+    /// A decoder a format change drained takes input again from here.
+    private func syncEsDecoder(sampleRate rate: Int32, source: UnsafePointer<AVChannelLayout>,
+                               output: UnsafePointer<AVChannelLayout>) {
+        guard graph != nil, Self.decodesEsMatrix(shaping: shaping, source: source, output: output) else {
+            if esDecoder != nil {
+                esDecoder = nil
+                EngineLog.emit("[AudioShaping] ES matrix decode off for this source", category: .session)
+            }
+            return
+        }
+        guard let layout = Self.esLayout(source: source, output: output) else {
+            esDecoder = nil
+            if !esLayoutRefusalLogged {
+                esLayoutRefusalLogged = true
+                EngineLog.emit("[AudioShaping] ES matrix decode listed, but the source is not a 5.1 "
+                               + "(\(source.pointee.nb_channels)ch \(AudioShapingMatrix.channels(of: source))); "
+                               + "it goes out as \(output.pointee.nb_channels)ch undecoded", category: .session)
+            }
+            return
+        }
+        if let current = esDecoder, current.sampleRate == Int(rate), current.layout == layout {
+            if current.hasEnded { current.reset() }
+            return
+        }
+        esDecoder = EsMatrixDecoder(sampleRate: Int(rate), layout: layout)
+        EngineLog.emit("[AudioShaping] ES matrix decode: 5.1 -> 7.1, the back centre out of the surround pair "
+                       + "at \(rate) Hz"
+                       + (esDecoder.map { ", \($0.latency) samples of STFT latency taken back out" }
+                          ?? ", the decoder refused the rate; the 5.1 goes out as 7.1 undecoded"),
+                       category: .session)
     }
 
     /// The loudness target's gain in force, in dB; nil without a target or a graph.
@@ -249,6 +347,7 @@ final class AudioShapingStage {
         defer {
             syncRenderer(sampleRate: sampleRate, source: sourceLayout, output: &outputLayout)
             syncMatrixDecoder(sampleRate: sampleRate, source: sourceLayout, output: &outputLayout)
+            syncEsDecoder(sampleRate: sampleRate, source: sourceLayout, output: &outputLayout)
         }
         if let old = graph {
             guard rebuildNeeded(sampleRate: newRate, outputLayout: newLayout, sourceLayout: sourceLayout) else { return true }
@@ -288,6 +387,13 @@ final class AudioShapingStage {
             }
             return
         }
+        if let decoder = esDecoder, channels == decoder.layout.inputChannels,
+           Int(outputLayout.nb_channels) == decoder.layout.outputChannels {
+            decoder.process(samples, frames: frames, pts: pts) { out, count, decodedPTS in
+                graph.process(out, frames: count, pts: decodedPTS, emit: emit)
+            }
+            return
+        }
         guard let renderer, channels == renderer.inputChannels, channels != Int(outputLayout.nb_channels) else {
             if channels != Int(outputLayout.nb_channels) {
                 if !mismatchLogged {
@@ -316,5 +422,6 @@ final class AudioShapingStage {
         graph?.reset()
         renderer?.reset()
         matrixDecoder?.reset()
+        esDecoder?.reset()
     }
 }

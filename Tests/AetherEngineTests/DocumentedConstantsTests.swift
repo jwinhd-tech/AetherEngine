@@ -520,6 +520,20 @@ final class DocumentedConstantsTests: XCTestCase {
         assertDocumented("| 1.0 | The one channel, at its own level | Silent |", docs)
     }
 
+    // MARK: - ES matrix decode
+
+    /// docs/formats.md states where the ES matrix decode puts the back centre and that the track leaves as
+    /// 7.1, which is what a host negotiates the route for.
+    func testEsMatrixDecodeNumbersMatchDocumentation() throws {
+        let docs = try documentation()
+        XCTAssertEqual(EsMatrixDecoder.backGain, Float(0.5.squareRoot()))
+        XCTAssertEqual(AudioShaping.esMatrixDecodedChannels, 8)
+        XCTAssertEqual(EsMatrixDecoder(sampleRate: 48_000)?.latency, 1536)
+        assertDocumented("| Back pair | The back centre, -3 dB in each |", docs)
+        assertDocumented("The STFT latency (1536 samples at 48 kHz) is taken back out", docs)
+        assertDocumented("On the software host it leaves as 8-channel PCM, and the route is negotiated for 8", docs)
+    }
+
     // MARK: - The Atmos rendition's CHANNELS value
 
     /// docs/formats.md and docs/source-map.md both print the CHANNELS value a stream-copied
