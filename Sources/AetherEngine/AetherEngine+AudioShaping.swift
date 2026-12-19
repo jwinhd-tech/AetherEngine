@@ -18,7 +18,8 @@ extension AetherEngine {
     /// so it survives audio-track switches, reloads and background returns, and it is what the next
     /// load uses. Passing the value already in force does nothing, and so does going from one
     /// inactive value to another (for example setting `lfeMixDB` with no cap): it is stored, but the
-    /// pipeline would be the same, so there is no rebuild.
+    /// pipeline would be the same, so there is no rebuild. A change to `matrixAlignmentMicroseconds` alone
+    /// is stored the same way: a running matrix decode keeps the delay it has found.
     ///
     /// **What it costs.** A change rebuilds the session at the playhead (`reloadAtCurrentPosition`):
     /// measured for the delay on the loopback route, about 0.3 s of held picture with the position
@@ -44,6 +45,13 @@ extension AetherEngine {
         guard next.isActive || previous.isActive else {
             EngineLog.emit("[AetherEngine] AE#923: audio shaping = \(next.summary) stored; nothing in it is "
                            + "active, so the session keeps its pipeline", category: .engine)
+            return
+        }
+        // Two values that differ only in where the channel alignment starts build the same pipeline, and
+        // a running decode already has its own: the value is for the next pipeline.
+        guard next.withoutAlignmentStarts != previous.withoutAlignmentStarts else {
+            EngineLog.emit("[AetherEngine] AE#923: matrix channel alignment starting values stored for the next "
+                           + "pipeline; the running decode keeps the delay it has found", category: .engine)
             return
         }
 
@@ -101,7 +109,7 @@ extension AetherEngine {
                                    + "stands and arrives at the next load", category: .engine)
                     return
                 }
-            } while delivered != self.loadedOptions.audioShaping
+            } while delivered.withoutAlignmentStarts != self.loadedOptions.audioShaping.withoutAlignmentStarts
                 && Self.audioDelayRecutIsPossible(state: self.state, isLive: self.isLive, liveWindow: self.liveWindow)
         }
     }

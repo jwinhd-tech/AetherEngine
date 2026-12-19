@@ -984,6 +984,19 @@ On the loopback the 5.1 leaves through the bridge like any shaped source: FLAC i
 
 The window is 2048 points at 48 kHz (4096 at 96 kHz, 8192 above 100 kHz), so about 43 ms at any rate, with 75% overlap.
 
+**Channel alignment (`ChannelAlignmentTracker`).** Some transfers have one channel a few samples late, a playback head's azimuth error. A centre sound in such a pair turns out of phase towards high frequencies, and the steering reads out of phase as surround: the s and t sounds of the dialogue come from the rear speakers. The decoder measures the delay from the spectra it already has and lines the two channels up before it steers. The file is not touched.
+
+- **Reading.** Every 16 frames (0.17 s at 48 kHz) the tracker finds the delay that maximises the real part of the averaged cross-spectrum (left times the conjugate of right, 1 to 8 kHz, energy-weighted, about 4 s of averaging) over ±8 samples in 0.05 steps. Positive is left late. The peak's height over the summed geometric mean of the two powers is the confidence (at most 1).
+- **Which readings count.** Confidence 0.35 or more, not at the edge of the search, not in the first second, and with the peak of the cross-spectrum's magnitude within 1.5 samples of it. The last test turns away a matrix's own surround: it is out of phase in Lt/Rt, so its magnitude peaks at 0 while the real part peaks 4 to 5 samples off.
+- **Target.** Three counting readings in a row within 0.3 samples set the target, their median. A target under 0.5 samples (10 µs) is 0, so a track that is in time comes out bit for bit as without the alignment.
+- **A jump.** 0.75 s averages are read beside the long ones. When their readings agree on a delay more than 1 sample from the target, the long averages restart from them and the target moves there: a reel with another offset, or a seek into one, is followed in about 3 s.
+- **Applied.** The delay moves towards the target by at most 16 samples a second, frame by frame (a 5-sample change takes 0.3 s). Each bin's phase is turned: left forward and right back by half the delay each.
+- Sample counts are given at 48 kHz and scale with the rate, so 44.1 and 96 kHz tracks behave the same in time.
+- **Seeks** keep the averages and the delay (`reset()` leaves the tracker alone). **A new track or format** starts over, from the host's starting value for that stream when it gives one: `AudioShaping.matrixAlignmentMicroseconds`, in microseconds, positive when the left channel is late, within `matrixAlignmentRangeMicroseconds` (±167 µs). A change to it alone rebuilds nothing; a running decode keeps what it found.
+- **The log** names what was found, for a host that remembers it per title: `[AudioShaping] matrix surround decode: left channel 70.6 µs late (3.39 samples at 48000 Hz), lining it up`, the same with `to start, the host's value` for a starting value, and `left and right in time` when the target goes back to 0. A target is logged again once it moves 0.25 samples or more.
+- The ES matrix decode runs without it: its two surrounds are separate channels of a discrete mix, not one transfer's pair.
+- Out of reach: an offset beyond ±8 samples, and a source whose two channels carry different elements at different delays (a score recorded on a spaced pair next to dialogue in time) can only be lined up for whichever dominates.
+
 **Timing.** The STFT delays its content by three quarters of its window (1536 samples at 48 kHz). The decoder drops that priming and carries the timestamps itself, as `AudioShapingGraph` does: output sample k is input sample k. A drain pushes the held tail out; a seek resets the decoder.
 
 **Measured** (2026-12-07, synthetic Lt/Rt at 48 kHz, see [measurements › Matrix surround decode](measurements.md#matrix-surround-decode-2026-12-07)):
@@ -992,6 +1005,12 @@ The window is 2048 points at 48 kHz (4096 at 96 kHz, 8192 above 100 kHz), so abo
 - A source panned 45 degrees between two outputs comes back within 0.2 dB of its total.
 - A centred click comes out of the centre on its own sample.
 - About 3% of one core at 48 kHz on a 2.1 GHz Xeon. The FFT is plain Swift, the same code on every platform.
+
+**Measured, the channel alignment** (2026-12-19, see [measurements › Matrix channel alignment](measurements.md#matrix-channel-alignment-2026-12-19)):
+
+- Raise the Red Lantern (left 5.17 samples late), To Live and Die in L.A. (left 3.37) and Braindead (right 2.92) were lined up within 1.5 to 2.6 s. The surround's share of 3 to 4.5, 4.5 to 6.5 and 6.5 to 9 kHz fell from 74/74/5%, 29/75/65% and 16/59/58% to 0/0/1%, 0/1/1% and 0/0/0%.
+- Eleven films in time came out bit for bit as without it.
+- 0.3% to 0.6% of one core on top of the decode.
 
 ### 70mm six-track fold
 

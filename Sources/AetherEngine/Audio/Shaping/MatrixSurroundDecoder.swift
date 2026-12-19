@@ -26,6 +26,13 @@ import Foundation
 /// left-centre-right decoder and its surround output stays silent. That is what `EsMatrixDecoder` runs
 /// on a 5.1's surround pair to take a matrixed back centre back out.
 ///
+/// **Channel alignment** (`alignsChannels`, on by default). A transfer whose left and right are a few
+/// samples apart turns a centre sound out of phase towards high frequencies, which the steering reads as
+/// surround. `ChannelAlignmentTracker` measures the delay from the spectra the decoder already has and
+/// each frame is turned back into line before it is steered. A track that is in time comes out bit for
+/// bit as without it. `reset()` keeps what the tracker has learned; `alignmentStartMicroseconds` is where a
+/// new decoder starts. The ES matrix decode runs without it: a 5.1's surrounds are not one transfer's pair.
+///
 /// **Timing.** The STFT delays its content by `latency` samples. The decoder drops that priming and
 /// carries the caller's timestamps itself, so output sample k is input sample k and carries that
 /// sample's pts, and `drain` pushes the held tail out. Same contract as `AudioShapingGraph`.
@@ -88,6 +95,8 @@ public final class MatrixSurroundDecoder {
     public let latency: Int
     /// The band the surround keeps; nil when it keeps none (a left-centre-right decode).
     public let surroundBand: ClosedRange<Double>?
+    /// Lines up a late left or right channel before the steering; nil when the decoder doesn't.
+    let alignment: ChannelAlignmentTracker?
     let fftSize: Int
     let hop: Int
     let surroundDelay: Int
@@ -145,14 +154,20 @@ public final class MatrixSurroundDecoder {
     /// `surroundDelaySeconds` is clamped to 0...0.1; 0 leaves the surround undelayed. `surroundBand` is the
     /// band the surround keeps (`surroundBandHz` by default); nil keeps none, so everything steered to the
     /// surround goes back to left and right (a band that is not positive and rising counts as nil).
+    /// `alignsChannels` lines up a late left or right channel first (`ChannelAlignmentTracker`), starting
+    /// from `alignmentStartMicroseconds` (positive when the left channel is late; nil or 0 for in time).
     public init?(sampleRate: Int, layout: Layout = .fivePointOne,
                  surroundDelaySeconds delay: Double = MatrixSurroundDecoder.surroundDelaySeconds,
-                 surroundBand: ClosedRange<Double>? = MatrixSurroundDecoder.surroundBandHz) {
+                 surroundBand: ClosedRange<Double>? = MatrixSurroundDecoder.surroundBandHz,
+                 alignsChannels: Bool = true, alignmentStartMicroseconds: Double? = nil) {
         guard sampleRate >= 8000, sampleRate <= 384_000, layout.isValid else { return nil }
         self.sampleRate = sampleRate
         self.layout = layout
         let n = Self.fftSize(sampleRate: sampleRate)
         fftSize = n
+        alignment = alignsChannels
+            ? ChannelAlignmentTracker(sampleRate: sampleRate, fftSize: n, startMicroseconds: alignmentStartMicroseconds)
+            : nil
         hop = n / 4
         latency = n - n / 4
         bins = n / 2 + 1
@@ -214,7 +229,8 @@ public final class MatrixSurroundDecoder {
         sampleRate > 100_000 ? 8192 : sampleRate > 50_000 ? 4096 : 2048
     }
 
-    /// Drops everything in flight, for a seek or a restart.
+    /// Drops everything in flight, for a seek or a restart. The channel alignment stays: its averages
+    /// and its delay belong to the track, so a seek does not learn them again.
     public func reset() {
         historyL.update(repeating: 0, count: fftSize)
         historyR.update(repeating: 0, count: fftSize)
@@ -289,10 +305,13 @@ public final class MatrixSurroundDecoder {
         for k in 0..<bins {
             let kr = (n - k) & (n - 1)
             let a = Double(zRe[k]), b = Double(zIm[k]), c = Double(zRe[kr]), d = Double(zIm[kr])
-            let lr = (a + c) / 2, li = (b - d) / 2
-            let rr = (b + d) / 2, ri = (c - a) / 2
-            specL[2 * k] = lr; specL[2 * k + 1] = li
-            specR[2 * k] = rr; specR[2 * k + 1] = ri
+            specL[2 * k] = (a + c) / 2; specL[2 * k + 1] = (b - d) / 2
+            specR[2 * k] = (b + d) / 2; specR[2 * k + 1] = (c - a) / 2
+        }
+        if let alignment { align(with: alignment) }
+        for k in 0..<bins {
+            let lr = specL[2 * k], li = specL[2 * k + 1]
+            let rr = specR[2 * k], ri = specR[2 * k + 1]
             instant[k] = lr * lr + li * li
             instant[bins + k] = rr * rr + ri * ri
             // Lt * conj(Rt)
@@ -313,6 +332,30 @@ public final class MatrixSurroundDecoder {
         historyL.update(from: historyL + hop, count: n - hop)
         historyR.update(from: historyR + hop, count: n - hop)
         staged = 0
+    }
+
+    /// Feeds the frame's spectra to the tracker and turns them by the delay it applies: left forward and
+    /// right back by half of it each, bin by bin (e^(+j pi f tau / fs) and its conjugate). A delay of 0
+    /// leaves the frame untouched. A target the tracker reports goes to the log.
+    private func align(with tracker: ChannelAlignmentTracker) {
+        let tau = tracker.frame(left: specL, right: specR)
+        if tau != 0 {
+            let n = Double(fftSize)
+            for k in 0..<bins {
+                let angle = Double.pi * tau * Double(k) / n
+                let c = cos(angle), s = sin(angle)
+                let lr = specL[2 * k], li = specL[2 * k + 1]
+                specL[2 * k] = lr * c - li * s
+                specL[2 * k + 1] = lr * s + li * c
+                let rr = specR[2 * k], ri = specR[2 * k + 1]
+                specR[2 * k] = rr * c + ri * s
+                specR[2 * k + 1] = ri * c - rr * s
+            }
+        }
+        if let report = tracker.takeReport() {
+            EngineLog.emit("[AudioShaping] matrix surround decode: "
+                           + ChannelAlignmentTracker.describe(report, sampleRate: sampleRate), category: .session)
+        }
     }
 
     /// Centred moving average over 2 * `frequencySmoothing` + 1 bins, edges repeated.

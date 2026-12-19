@@ -37,6 +37,13 @@ the public-API contract.
   decoder with no surround band) and leaves as 7.1: fronts and LFE untouched, the decoded surrounds on the
   side pair, the back centre at -3 dB in each back channel. `MatrixSurroundDecoder` takes a `surroundBand`
   (nil for no surround) for it. An unlisted track plays as before.
+- **The matrix surround decode lines up a late left or right channel (`ChannelAlignmentTracker`).** A
+  transfer whose channels are a few samples apart (a playback head's azimuth error) turns a centre sound out
+  of phase towards high frequencies, and the decode sent it to the surround: the s and t sounds of the
+  dialogue came from the rear speakers, 60% to 75% of 4.5 to 9 kHz on the worst films. The decoder now reads
+  the delay from its own spectra and turns each frame back into line before it steers, in its first 1.5 to
+  3 s; a track in time comes out bit for bit as before, and a seek keeps the delay. `AudioShaping` takes a
+  starting value per stream (`matrixAlignmentMicroseconds`), and the log names the delay it finds.
 - **Untagged SD shows as BT.601 (branch `exact-heights`).** A picture narrower than 1280 and no taller
   than 576 lines that declares neither primaries nor matrix was shown as BT.709, the HD reading. It now
   gets the BT.601 matrix with SMPTE-C (up to 486 lines) or EBU primaries, as DVDs are made, on both routes:

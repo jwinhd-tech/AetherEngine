@@ -25,7 +25,9 @@ import AetherLibswresample
 /// The matrix surround decode (`AudioShaping.matrixSurroundStreams`) sits in the same place the other
 /// way round: the resampler writes the source's stereo, `MatrixSurroundDecoder` turns it into the 5.1
 /// the graph and the output carry, and its own latency never reaches the timeline. It needs the graph
-/// too: without one the resampler maps the stereo onto the front pair of the 5.1.
+/// too: without one the resampler maps the stereo onto the front pair of the 5.1. The decoder lines up a
+/// late left or right channel itself (`ChannelAlignmentTracker`), from the stream's starting value
+/// (`AudioShaping.matrixAlignmentMicroseconds`); a seek's `reset()` keeps what it has found.
 ///
 /// The ES matrix decode (`AudioShaping.esMatrixStreams`) is the same arrangement one size up: the
 /// resampler writes the source's own 5.1, `EsMatrixDecoder` turns it into the 7.1 the graph and the output
@@ -201,10 +203,12 @@ final class AudioShapingStage {
             if current.hasEnded { current.reset() }
             return
         }
-        matrixDecoder = MatrixSurroundDecoder(sampleRate: Int(rate), layout: layout)
+        matrixDecoder = MatrixSurroundDecoder(sampleRate: Int(rate), layout: layout,
+                                              alignmentStartMicroseconds: shaping.matrixAlignmentStartMicroseconds)
         EngineLog.emit("[AudioShaping] matrix surround decode: 2ch Lt/Rt -> L/C/R + surround as "
                        + "\(layout.channels)ch at \(rate) Hz"
-                       + (matrixDecoder.map { ", \($0.latency) samples of STFT latency taken back out" }
+                       + (matrixDecoder.map { ", \($0.latency) samples of STFT latency taken back out, "
+                          + "a late left or right channel lined up" }
                           ?? ", the decoder refused the rate; the stereo plays on the front pair"),
                        category: .session)
     }

@@ -502,6 +502,40 @@ final class DocumentedConstantsTests: XCTestCase {
         assertDocumented("2048 points at 48 kHz (4096 at 96 kHz, 8192 above 100 kHz)", docs)
     }
 
+    // MARK: - Matrix channel alignment
+
+    /// docs/formats.md states the channel alignment's rules, which decide when a matrixed track is
+    /// turned and by how much.
+    func testMatrixChannelAlignmentNumbersMatchDocumentation() throws {
+        let docs = try documentation()
+        XCTAssertEqual(ChannelAlignmentTracker.referenceRate, 48_000)
+        XCTAssertEqual(ChannelAlignmentTracker.readingFrames, 16)
+        XCTAssertEqual(ChannelAlignmentTracker.bandHz, 1000 ... 8000)
+        XCTAssertEqual(ChannelAlignmentTracker.averagingSeconds, 4)
+        XCTAssertEqual(ChannelAlignmentTracker.searchSamples, 8)
+        XCTAssertEqual(ChannelAlignmentTracker.stepSamples, 0.05)
+        XCTAssertEqual(ChannelAlignmentTracker.minimumConfidence, 0.35)
+        XCTAssertEqual(ChannelAlignmentTracker.warmUpSeconds, 1)
+        XCTAssertEqual(ChannelAlignmentTracker.envelopeToleranceSamples, 1.5)
+        XCTAssertEqual(ChannelAlignmentTracker.agreeingReadings, 3)
+        XCTAssertEqual(ChannelAlignmentTracker.agreementSamples, 0.3)
+        XCTAssertEqual(ChannelAlignmentTracker.deadbandSamples, 0.5)
+        XCTAssertEqual(ChannelAlignmentTracker.fastAveragingSeconds, 0.75)
+        XCTAssertEqual(ChannelAlignmentTracker.jumpSamples, 1)
+        XCTAssertEqual(ChannelAlignmentTracker.slewSamplesPerSecond, 16)
+        XCTAssertEqual(ChannelAlignmentTracker.reportStepSamples, 0.25)
+        assertDocumented("Every 16 frames (0.17 s at 48 kHz)", docs)
+        assertDocumented("1 to 8 kHz, energy-weighted, about 4 s of averaging) over ±8 samples in 0.05 steps", docs)
+        assertDocumented("Confidence 0.35 or more, not at the edge of the search, not in the first second", docs)
+        assertDocumented("magnitude within 1.5 samples of it", docs)
+        assertDocumented("Three counting readings in a row within 0.3 samples", docs)
+        assertDocumented("A target under 0.5 samples (10 µs) is 0", docs)
+        assertDocumented("0.75 s averages are read beside the long ones", docs)
+        assertDocumented("more than 1 sample from the target", docs)
+        assertDocumented("at most 16 samples a second", docs)
+        assertDocumented("once it moves 0.25 samples or more", docs)
+    }
+
     // MARK: - 70mm six-track fold
 
     /// docs/formats.md and docs/measurements.md state the fold's trim and pan, which set how loud a

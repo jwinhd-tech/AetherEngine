@@ -77,6 +77,18 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
     /// source is on the host's list. The host-facing value never sets it.
     var decodesMatrix = false
 
+    /// Where the decode of a listed matrixed track (`matrixSurroundStreams`) starts its channel alignment,
+    /// by container stream index: the delay between the track's left and right channels in microseconds,
+    /// positive when the left channel is late. The decoder lines a late channel up by itself
+    /// (`ChannelAlignmentTracker`), in its first 2 to 3 s; a host that remembers the delay the log reported
+    /// for a title passes it back here, so the next session starts lined up. Brought into
+    /// `matrixAlignmentRangeMicroseconds`; a stream that is not listed, or a value under 10 µs, starts in
+    /// time. Changing only this does not rebuild a running session: its decoder keeps what it found.
+    public var matrixAlignmentMicroseconds: [Int: Double]
+
+    /// Set by `resolved(forStream:)` like `decodesMatrix`: the starting value for that source.
+    var matrixAlignmentStartMicroseconds: Double?
+
     /// Container stream indices (`TrackInfo.id`) of 70mm six-track tracks whose left-centre and
     /// right-centre screen channels are labelled as side surrounds. Such a track reads as 6.0: front
     /// left, right and centre, a back centre (the one surround of a 70mm print) and the side pair, so
@@ -130,7 +142,8 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
     public init(maxChannels: Int? = nil, dialogueGainDB: Double = 0, compressor: Compressor? = nil,
                 loudnessTargetLUFS: Double? = nil, lfeMixDB: Double? = nil, binaural: Bool = false,
                 matrixSurroundStreams: Set<Int> = [], sixTrackFoldStreams: Set<Int> = [],
-                monoCentreStreams: Set<Int> = [], esMatrixStreams: Set<Int> = []) {
+                monoCentreStreams: Set<Int> = [], esMatrixStreams: Set<Int> = [],
+                matrixAlignmentMicroseconds: [Int: Double] = [:]) {
         self.maxChannels = maxChannels
         self.dialogueGainDB = dialogueGainDB
         self.compressor = compressor
@@ -141,7 +154,15 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
         self.sixTrackFoldStreams = sixTrackFoldStreams
         self.monoCentreStreams = monoCentreStreams
         self.esMatrixStreams = esMatrixStreams
+        self.matrixAlignmentMicroseconds = matrixAlignmentMicroseconds
     }
+
+    /// The starting delays the engine takes, in microseconds either way: the channel alignment's search
+    /// (8 samples at 48 kHz).
+    public static let matrixAlignmentRangeMicroseconds: ClosedRange<Double> = {
+        let reach = ChannelAlignmentTracker.searchSamples / ChannelAlignmentTracker.referenceRate * 1e6
+        return -reach ... reach
+    }()
 
     /// The channel count a matrix-decoded stereo source leaves with (5.1).
     static let matrixDecodedChannels: Int32 = 6
@@ -236,11 +257,30 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
                      matrixSurroundStreams: matrixSurroundStreams.filter { $0 >= 0 },
                      sixTrackFoldStreams: sixTrackFoldStreams.filter { $0 >= 0 },
                      monoCentreStreams: monoCentreStreams.filter { $0 >= 0 },
-                     esMatrixStreams: esMatrixStreams.filter { $0 >= 0 })
+                     esMatrixStreams: esMatrixStreams.filter { $0 >= 0 },
+                     matrixAlignmentMicroseconds: matrixAlignmentMicroseconds.compactMapValues(Self.alignmentStart)
+                         .filter { $0.key >= 0 })
         c.decodesMatrix = decodesMatrix
+        c.matrixAlignmentStartMicroseconds = matrixAlignmentStartMicroseconds.flatMap(Self.alignmentStart)
         c.foldsSixTrack = foldsSixTrack
         c.centresMono = centresMono
         c.decodesEsMatrix = decodesEsMatrix
+        return c
+    }
+
+    /// A starting delay brought into `matrixAlignmentRangeMicroseconds`; nil for one that is not finite.
+    private static func alignmentStart(_ microseconds: Double) -> Double? {
+        guard microseconds.isFinite else { return nil }
+        return min(max(microseconds, matrixAlignmentRangeMicroseconds.lowerBound),
+                   matrixAlignmentRangeMicroseconds.upperBound)
+    }
+
+    /// This value without the channel alignment's starting values: two values that differ only there build
+    /// the same pipeline, so a change between them needs no rebuild.
+    var withoutAlignmentStarts: AudioShaping {
+        var c = self
+        c.matrixAlignmentMicroseconds = [:]
+        c.matrixAlignmentStartMicroseconds = nil
         return c
     }
 
@@ -261,14 +301,16 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
     }
 
     /// This value as the pipeline for the source at container stream `index` applies it: the matrix
-    /// surround decode, the six-track fold, the mono centre and the ES matrix decode are on when the host
-    /// listed that stream. Every pipeline resolves the session's value before asking
+    /// surround decode (with that stream's starting channel alignment), the six-track fold, the mono centre
+    /// and the ES matrix decode are on when the host listed that stream. Every pipeline resolves the session's value before asking
     /// `isActive(forSourceChannels:)`; an unresolved value never decodes a matrix, folds a six-track,
     /// centres mono or decodes ES. A stream on both the matrix and the mono list is decoded, not centred;
     /// one on both the six-track fold and the ES list is folded.
     func resolved(forStream index: Int32?) -> AudioShaping {
         var copy = self
         copy.decodesMatrix = index.map { $0 >= 0 && matrixSurroundStreams.contains(Int($0)) } ?? false
+        copy.matrixAlignmentStartMicroseconds = copy.decodesMatrix
+            ? index.flatMap { matrixAlignmentMicroseconds[Int($0)] } : nil
         copy.foldsSixTrack = index.map { $0 >= 0 && sixTrackFoldStreams.contains(Int($0)) } ?? false
         copy.centresMono = !copy.decodesMatrix
             && (index.map { $0 >= 0 && monoCentreStreams.contains(Int($0)) } ?? false)

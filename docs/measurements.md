@@ -897,6 +897,38 @@ There is no other tick budget (#941 round 3). Ticks once ran on wall time and ex
 - **A film's matrixed track** (Basic Instinct, FLAC 2.0 24-bit, three 30 s windows): port against model -121, -113 and -104 dB. The share of the decoded energy in the surround was 19% in a scored scene and 4% and 0% in two dialogue scenes, where the centre carried 85% and 98%.
 - **Cost.** 25 to 34 times real time on one core of a 2.1 GHz Xeon at 48 kHz, so about 3%; 7 times at 192 kHz. Under callgrind 39% of the instructions are the FFT (three 2048-point complex transforms per 512-sample hop) and most of the rest the per-bin steering. The FFT is plain Swift rather than vDSP so the code that was measured is the code that ships.
 
+### Matrix channel alignment (2026-12-19)
+
+`ChannelAlignmentTracker` began as a Python prototype on the decoder's model. The engine's version is a streaming port of a causal reference of that prototype: a reading applies from its own frame on, where the prototype, decoding a block at a time, also applied it to the 15 frames before.
+
+- **Port against the reference.** Six windows (three films with a late channel, two in time, the Matrixed Stereo Test), fed one hop at a time: the same applied delay at every frame (difference 0.0 samples), the output within -104 to -116 dB of the reference's, and the three windows in time bit for bit as without the alignment.
+- **The films it was written for** (30 s windows, 48 kHz; the share is the surround's part of 3 to 4.5, 4.5 to 6.5 and 6.5 to 9 kHz after the first 3 s):
+
+| Film | Late channel | Lined up by | Settled after | Share as is | Lined up |
+| --- | --- | --- | --- | --- | --- |
+| Raise the Red Lantern | left, 5.17 samples | +5.25 | 1.7 s | 74/74/5% | 0/0/1% |
+| To Live and Die in L.A. | left, 3.37 | +3.40 | 2.6 s | 29/75/65% | 0/1/1% |
+| Braindead | right, 2.92 | -2.85 | 1.5 s | 16/59/58% | 0/0/0% |
+| Back to the Future Part II, The Nightmare Before Christmas, the Matrixed Stereo Test | in time | 0 | - | | bit for bit |
+
+- **Thirty-two more windows** (60 s of 31 films' matrixed 2.0 tracks): the surround's share of 3 to 9 kHz, averaged over 2 s segments.
+  - In time, target 0 the whole minute, bit for bit: Jacob's Ladder, True Romance, Driving Miss Daisy, Prizzi's Honor, Platoon, Who Framed Roger Rabbit, Christine, This Is Spinal Tap, Bob Roberts.
+  - A late channel: Bloodsport 33.9% to 8.0%, Labyrinth 21.0% to 4.0%, E.T. the Extra-Terrestrial 17.6% to 3.8%, Chaplin 13.7% to 2.6%, Above the Law 11.1% to 6.8%, Barton Fink 9.1% to 1.9%, Back to the Future 9.6% to 6.0%, Crocodile Dundee 4.9% to 1.6%.
+  - A delay that changes with the sound (a score on a spaced pair, dialogue in time): Batman (1989) 10.2% to 11.6%, The Blob 17.1% to 20.1%, Cemetery Man 18.2% to 18.1%, Akira 15.6% to 12.9%. The decoder lines up whichever sound dominates, and the dialogue after the music stays out of line until the tracker follows it.
+- **The prototype's rules.** Two of the tests written for the build failed on them: surround-only noise (out of phase) set a target of -4.3 samples, from a sidelobe at 0.39 confidence, and a reel that went from in time to 3 samples late was still 0.65 samples short 4.5 s later. Over all 38 windows, in 2 s segments:
+
+| Rules | Segments 10 points better | 10 points worse | Points added in the worse ones |
+| --- | --- | --- | --- |
+| The prototype's (4 s averages, 4 samples a second) | 152 | 34 | 1,335 |
+| With the envelope test | 155 | 31 | 1,295 |
+| With the envelope test and the 0.75 s averages | 157 | 17 | 581 |
+| The engine's (both, and 16 samples a second) | 156 | 15 | 496 |
+| 8 s averages with the envelope test | 155 | 36 | 1,573 |
+
+  A slower tracker was worse in every film whose delay changes with the sound: Batman's minute read 28.6% with the prototype's rules.
+- **Synthetic.** A centre sound 3.0 or 1.7 samples late is lined up within 0.1 sample by 1.5 s, the surround's share of 4.5 to 6.5 kHz 70% and 11% as is, 0.4% lined up. Out-of-phase noise (white, or 3 to 7 kHz) and a spaced pair of eight sources at up to 20 samples set no target. A 62.5 µs delay reads 62.5 µs at 44.1, 48 and 96 kHz.
+- **Cost.** 30 s at 48 kHz on one core of a 2.3 GHz Xeon: the decode alone 0.63 s, with a delay applied 0.80 s, in time 0.73 s, so 0.3% to 0.6% of a core on top. Most of it is the phase turn of each bin while a delay is applied.
+
 ### ES matrix decode (2026-12-18)
 
 `EsMatrixDecoder` runs `MatrixSurroundDecoder` with no surround band on a 5.1's surround pair. Synthetic 5.1 at 48 kHz, sines at a quarter of full scale, fed in chunks of 1 to 4,000 frames:

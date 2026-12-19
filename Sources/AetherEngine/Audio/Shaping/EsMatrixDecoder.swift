@@ -8,7 +8,8 @@ import Foundation
 /// back channel comes from both surround speakers, beside the listener. The pair is the same 3:2 matrix
 /// as the front of a Dolby Stereo track, so it is decoded with `MatrixSurroundDecoder` with no surround
 /// leg (`surroundBand` nil): what both surrounds share comes back as the back centre, what one of them
-/// carries alone stays in it.
+/// carries alone stays in it. Without the channel alignment: the two surrounds are separate channels of a
+/// discrete mix, not one transfer's pair, so a delay between them is the mix's own.
 ///
 /// The 7.1 it writes:
 /// - Front left, right, centre and the LFE: the source's own, untouched.
@@ -58,6 +59,8 @@ final class EsMatrixDecoder {
     var latency: Int { core.latency }
     /// True after `drain` until `reset()`.
     var hasEnded: Bool { core.hasEnded }
+    /// Whether its core lines up a late channel: never, see the type's notes.
+    var alignsChannels: Bool { core.alignment != nil }
 
     /// The left-centre-right decode of the surround pair (L R C S, the S always silent).
     private let core: MatrixSurroundDecoder
@@ -74,7 +77,8 @@ final class EsMatrixDecoder {
     init?(sampleRate: Int, layout: Layout = .sideToSevenOne) {
         guard layout.isValid,
               let core = MatrixSurroundDecoder(sampleRate: sampleRate, layout: .fourChannel,
-                                               surroundDelaySeconds: 0, surroundBand: nil) else { return nil }
+                                               surroundDelaySeconds: 0, surroundBand: nil,
+                                               alignsChannels: false) else { return nil }
         self.layout = layout
         self.core = core
     }
