@@ -2227,8 +2227,15 @@ import AetherLibavutil
 /// Hollywood L R C LFE Ls Rs Lsr Rsr", but those are two different layouts. The Hollywood order IS
 /// MPEG_7_1_C; `AAC_7_1` is FC FLc FRc FL FR BL BR LFE. The tag never matched the prose.
 ///
+/// 7.1 is WAVE_7_1, not MPEG_7_1_C (2026-12-18). FFmpeg writes FL FR FC LFE BL BR SL SR, and
+/// CoreAudio calls FFmpeg's back pair the REAR surrounds (Rls Rrs) and its side pair the surrounds
+/// (Ls Rs): WAVE_7_1 is L R C LFE Rls Rrs Ls Rs, the order CoreMedia also assumes for an 8-channel
+/// FLAC on the native route. MPEG_7_1_C (L R C LFE Ls Rs Rls Rrs) names the two pairs the other way
+/// round, so a 7.1 room played the sides from the back speakers and the backs from the sides. A
+/// stereo downmix puts both pairs in the same place, which is why the downmix check below passed.
+///
 /// Every tag below was verified channel by channel against the resampler's order through a real
-/// downmix: all of them place all channels identically.
+/// downmix, and 7.1's two surround pairs by their labels as well.
 func audioChannelLayoutTag(for channels: Int32) -> AudioChannelLayoutTag {
     switch channels {
     case 1:  return kAudioChannelLayoutTag_Mono            // FC, and a mono track is not a centre
@@ -2238,7 +2245,7 @@ func audioChannelLayoutTag(for channels: Int32) -> AudioChannelLayoutTag {
     case 5:  return kAudioChannelLayoutTag_MPEG_5_0_A      // FL FR FC BL BR
     case 6:  return kAudioChannelLayoutTag_MPEG_5_1_A      // FL FR FC LFE BL BR
     case 7:  return kAudioChannelLayoutTag_MPEG_6_1_A      // FL FR FC LFE BL BR BC
-    case 8:  return kAudioChannelLayoutTag_MPEG_7_1_C      // FL FR FC LFE BL BR Ls Rs
+    case 8:  return kAudioChannelLayoutTag_WAVE_7_1        // FL FR FC LFE BL BR SL SR = L R C LFE Rls Rrs Ls Rs
     default: return kAudioChannelLayoutTag_DiscreteInOrder | UInt32(channels)
     }
 }

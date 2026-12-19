@@ -707,6 +707,16 @@ Current rule: [architecture-software.md › Audio channel layout and timestamps]
 
 Only 5.0 and 5.1 lined up, which is why nobody noticed. The two functions now live side by side, and a test holds them against each other twice: once structurally, and once by rendering each channel through a real downmix. 6.1 is the one channel count CoreAudio has no matching tag for, so the resampler is pointed at 6.1(back) rather than leaving the common tags for a `UseChannelDescriptions` layout.
 
+**7.1's side and back pairs (2026-12-18, fork `exact-heights-shipped`).** The fix above stamped 7.1 as `MPEG_7_1_C` (L R C LFE Ls Rs Rls Rrs) on FFmpeg's FL FR FC LFE BL BR SL SR, so CoreAudio took the back pair for the surrounds and the side pair for the rear surrounds. The downmix check passed because a stereo downmix places both pairs alike. Heard with a channel-ID clip (FLAC 7.1, each channel's name and then pink noise) on a Dolby Vision Profile 7 FEL picture, so it played on the software host, through an Apple TV into a Sonos Beam Ultra with two rear speakers:
+
+| Channel | Native route (FLAC, CoreMedia's 8-channel order) | Software host, `MPEG_7_1_C` |
+| --- | --- | --- |
+| Side left, side right | the bar and that side's rear | that side's rear only |
+| Back left, back right | that side's rear only | the bar and that side's rear |
+| Front left, centre, front right | in place | in place |
+
+The stamp is `WAVE_7_1` now (L R C LFE Rls Rrs Ls Rs), the order CoreMedia assumes for an 8-channel FLAC, and `ChannelLayoutOrderTests` pins the two pairs by label.
+
 ### Parked video read wait
 
 Observed on sources slower than real time (AE#1025): the on-demand loop paused at the wrong times, starved the renderer while it waited, and resumed 2 s late. Three rules came out of it: a pause arm, a 20 ms cap on the parked read wait, and a full layer counting as ready on resume.

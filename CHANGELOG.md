@@ -46,6 +46,14 @@ the public-API contract.
 
 ### Fixed
 
+- **7.1 on the software host plays its sides and backs in their own places.** `audioChannelLayoutTag`
+  stamped 7.1 as `MPEG_7_1_C` (L R C LFE Ls Rs Rls Rrs), but FFmpeg's 7.1 is FL FR FC LFE BL BR SL SR,
+  whose back pair CoreAudio calls the rear surrounds. So the renderer played a 7.1 track's side pair from
+  the back speakers and its back pair from the sides: on the Dolby Vision FEL route, DVDs and the software
+  codecs, and in any 7.1 an audio shaping wrote there. The tag is now `WAVE_7_1` (L R C LFE Rls Rrs Ls
+  Rs), the order CoreMedia already assumes for an 8-channel FLAC on the native route. The downmix check
+  in `ChannelLayoutOrderTests` could not see it, since a stereo downmix places both pairs alike; the
+  test now pins the two pairs by label.
 - **Three to five channel audio keeps every channel on the software host.** `AudioDecoder` wrote FFmpeg's
   default layout for the source's count, and those (2.1, 4.0, 5.0) have no place for some channels such
   a source carries: a 3.0 source's centre folded into the fronts, 3.1 and 4.1 lost the LFE, quad's rear
