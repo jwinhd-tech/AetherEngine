@@ -922,6 +922,23 @@ The fold's trim (`AudioShaping.sixTrackFoldTrimDB`, -6 dB) comes from the loudes
 - **What the centre sums.** The centre takes the centre plus half of each centre-pair channel, and in the finale both follow the centre closely (0.88 and 0.95), so the centre is the channel that peaks.
 - **The pair is screen sound.** Correlation with the front neighbour (100 Hz to 6 kHz), ten 20 s windows: left-centre to left 0.65 to 0.95, right-centre to right 0.51 to 0.97. A surround channel of the same era tracks the fronts far less (0.03 to 0.31 on the other 70mm tracks checked).
 
+### AAC priming over the relay (Sodalite#267)
+
+Measured 2026-12-04 on macOS 27 with AVPlayer, the click of a 1 kHz burst against a white frame every 2 s, the audio captured through ScreenCaptureKit and mapped to item time. A negative number is audio ahead of the picture; the run-to-run noise is about 10 ms. Rule: [formats › Audio](formats.md#audio).
+
+| Fixture | Source played directly | Relay before | Relay after |
+| --- | --- | --- | --- |
+| MP4, HE-AAC v1 (afconvert), audio edit list | -8 ms | -96 to -111 ms | -4 to -22 ms |
+| MP4, AAC-LC (ffmpeg `aac`), audio edit list | -9 ms | -67 ms | -22 ms |
+| MP4, AAC-LC (afconvert), audio edit list | -23 ms | -67 ms | -22 ms |
+| MKV, HE-AAC with `CodecDelay` | (AVPlayer does not open it) | not measured | -22 ms |
+| MP4, AAC-LC, no audio edit list | -10 ms | -23 ms | -22 ms (unchanged) |
+| ffmpeg's own HLS fMP4 of the HE-AAC MP4 | | 0 to -18 ms | |
+
+- Patching only the init of a "before" session with the one `elst` entry moved it from -96 to -10 / -23 ms. An `elst` on the video track as well changed nothing.
+- `AVAssetReader` on the relay's segments showed why: without an edit list it reports an implicit edit starting at 0.088 s, which is 2112 samples at the 24 kHz the HE-AAC track decodes at.
+- An end-of-item still read (`holdOutgoingPicture(on:)`) depends on this too. With the audio no longer cut 44 ms short, the item in `Issue1113OutgoingPictureTests` ended at 4.008 to 4.012 s against a last frame at 4.000 s, and a seek 1 ms back from the item end rendered nothing. The seekable range ended at 4.000 s.
+
 ## Host API
 
 Measurements and API history behind [api.md](api.md).

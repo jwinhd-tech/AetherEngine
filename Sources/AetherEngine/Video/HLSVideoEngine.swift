@@ -2585,7 +2585,9 @@ public final class HLSVideoEngine: @unchecked Sendable {
                     sourceTimeBase: audioStream.pointee.time_base,
                     bridge: nil,
                     stripAacAdts: stripAdts,
-                    language: audioLanguage
+                    language: audioLanguage,
+                    statesAACPriming: AACPrimingEditList.sourceStatesPriming(
+                        audioStream, containerFormatName: audioDem.containerFormatName)
                 )
                 // Audio fallback duration from codec-fixed frame sizes (AC3/EAC3=1536, AAC=1024).
                 let acp = audioStream.pointee.codecpar.pointee
