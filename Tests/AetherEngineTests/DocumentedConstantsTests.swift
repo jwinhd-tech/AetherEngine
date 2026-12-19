@@ -33,6 +33,13 @@ final class DocumentedConstantsTests: XCTestCase {
         assertDocumented("to the other readers of the same source for 60 s", docs)
     }
 
+    /// docs/formats.md quotes the smallest decoder skip the channel bridge fills (AE#1268).
+    func testDecoderSkipMinimumMatchesDocumentation() throws {
+        let docs = try documentation()
+        XCTAssertEqual(AudioBridge.decoderSkipMinimumSeconds, 0.005)
+        assertDocumented("It now fills a jump of 5 ms or more (`AudioBridge.decoderSkipMinimumSeconds`)", docs)
+    }
+
     func testResidentRunParkDepthMatchesDocumentation() throws {
         XCTAssertEqual(HLSSegmentProducer.residentRunMinimumDepth, 8)
         assertDocumented("The pump parks only when the run reaches at least 8 segments past its head",

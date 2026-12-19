@@ -46,6 +46,13 @@ the public-API contract.
 
 ### Fixed
 
+- **Re-encoded TrueHD no longer drifts ahead of the picture when the decoder skips short stretches (AE#1268, reported
+  with a full analysis by @imbenjamin).** On a Blu-ray remux of *Incredibles 2* the TrueHD decoder skipped 16
+  stretches of 11 to 103 ms ("Stream parameters not seen") while the packets ran on without a gap. Each was too short
+  for the AE#1208 fill, so the channel bridge's sound ended 1.06 s ahead by the end of the film. The bridge now
+  fills such a skip to the sample whenever packets went in and gave no audio, and logs `AE#1268 decoder skipped`.
+  Timestamp jitter without a silent packet is still left alone. From upstream 7.83.0.
+
 - **Sound no longer runs ahead of the picture when audio timestamps step ahead in small amounts (AE#1262, reported by @qoli).**
   AVPlayer plays stream-copied audio back to back and ignores timestamp steps, so a file whose AAC timestamps
   jumped 12 ms ahead every 6.4 s had its sound 588 ms early after 317 s, on direct AVPlayer and the loopback alike.

@@ -821,6 +821,7 @@ TrueHD, DTS-HD MA and the other tracks re-encoded to E-AC-3, FLAC or PCM stamp t
 
 - **Gaps are filled.** Outside live, the bridge fills a gap of a quarter second or more (`HLSSegmentProducer.audioHoleThresholdSeconds`) with silence in its own codec and logs `AE#1208 source gap … filled`. It fills only where the packets themselves jump, so timestamps that drift slowly against the sample count never turn into silence.
 - **Cap.** A gap longer than 30 s is left unfilled (`AudioBridge.maxGapFillSeconds`) and logged.
+- **Short decoder skips are filled to the sample (AE#1268).** A decoder can skip audio while its packets carry on without a gap. TrueHD does this with "Stream parameters not seen; skipping frame", and one Blu-ray remux skipped 16 stretches of 11 to 103 ms, 1.06 s in all. None reaches the quarter second above, so the bridge used to let them add up. It now fills a jump of 5 ms or more (`AudioBridge.decoderSkipMinimumSeconds`) when at least one packet since the last decoded one went in and gave no audio, and logs `AE#1268 decoder skipped`. Without such a packet a short jump is timestamp jitter (Matroska stores TrueHD times to the millisecond) and is left alone.
 - **This fork.** Upstream also hands each filled gap to its damaged-stretch skip (PR #1175), which this fork does not carry, so the producer only drains them.
 
 ### Audio that ends before the picture (AE#847)
