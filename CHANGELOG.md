@@ -46,6 +46,13 @@ the public-API contract.
 
 ### Fixed
 
+- **A segment request just below the producer's anchor restarts at once instead of waiting 30 s.** With an
+  empty cache, any request within two segments of the anchor counted as a cold start and waited for the
+  producer, but a producer never writes below its anchor. An audio switch near the end of a film reopened at
+  54.90 s on seg8, AVPlayer asked for seg6 first, and the picture stayed black for 30 s
+  (`seg6: cache miss after 30005ms`). Only a request at or up to two segments past the anchor waits now.
+  Covered by `SegmentFetchWaitTests`. From upstream 7.79.0.
+
 - **7.1 on the software host plays its sides and backs in their own places.** `audioChannelLayoutTag`
   stamped 7.1 as `MPEG_7_1_C` (L R C LFE Ls Rs Rls Rrs), but FFmpeg's 7.1 is FL FR FC LFE BL BR SL SR,
   whose back pair CoreAudio calls the rear surrounds. So the renderer played a 7.1 track's side pair from
