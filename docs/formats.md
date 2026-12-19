@@ -834,6 +834,23 @@ AVPlayer ends a muxed HLS item the moment its audio runs out, however much video
 - **Cap.** The fill is at most 10 minutes (`AudioTailPadding.maxFillSeconds`), written packet by packet as the encoder produces it. A final segment is seconds long, so only a corrupt last timestamp ever reaches the cap, and the log says `capped`.
 - **Limit.** The fill exists only in the segment written at end of file. On a source that arrives barely faster than its bitrate, with a silent tail longer than the producer's lead, AVPlayer waits at the end of the audio until that segment exists, and then plays on.
 
+### Audio timestamps that step ahead
+
+**Stream-copied AAC-LC and AC-3 stay within one frame of their timestamps, even when the timestamps step ahead in small amounts (AE#1262).** Some files carry audio whose timestamps jump a few milliseconds forward now and then, with no samples to fill the step. Usually the video carries the same steps, so by timestamps the two tracks stay together.
+
+AVPlayer does not follow those steps. It plays the decoded samples back to back from the first one it gets, and only a start or a seek lines it up again. Measured on macOS with a CoreAudio process tap, on the issue's synthetic file: 49 steps of 12 ms put the sound 588 ms ahead of the picture after 317 s. Direct AVPlayer on the MP4 and the engine's loopback behaved the same.
+
+The producer now counts the samples it has written (`AudioCadenceLedger`). Once the timestamps run a whole frame or more ahead of the decoded sound, it writes that many silent frames in the track's own codec before the next packet. On the same file the offset then stays between -22 and -45 ms for the whole run, and after a seek.
+
+Limits:
+
+- Timestamps that run behind the sound are left alone, since catching up would mean dropping sound.
+- Small steps may add at most 0.5 % of the time played, plus a quarter second. A track whose timestamps run ahead faster than that (a header that names the wrong sample rate) would get a gap every few frames, so the producer stops filling and logs `AE#1262 audio timestamps run ahead`.
+- Only codecs whose frames all decode to the same length and whose silence the engine can encode: AAC-LC and AC-3. Bridged tracks fill their own gaps (AE#1208). Live sources are not filled.
+- A step of a quarter second or more is a hole, filled whatever the budget, up to 10 minutes (`AudioCadenceLedger.maxFillSeconds`). Upstream fills a Matroska hole earlier, in its damaged-stretch handling (PR #1175), which this fork does not carry, so here the ledger fills holes in both containers.
+
+Each fill logs `AE#1262 … silent … frame(s) before …s` (the first three, then every hundredth).
+
 ### Audio shaping
 
 `LoadOptions.audioShaping` / `setAudioShaping(_:)` (AE#923) shape the decoded PCM before it is re-encoded (loopback) or rendered (software host, FFmpeg audio-only host). Ten settings, in any combination:

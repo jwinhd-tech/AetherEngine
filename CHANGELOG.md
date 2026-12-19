@@ -46,6 +46,13 @@ the public-API contract.
 
 ### Fixed
 
+- **Sound no longer runs ahead of the picture when audio timestamps step ahead in small amounts (AE#1262, reported by @qoli).**
+  AVPlayer plays stream-copied audio back to back and ignores timestamp steps, so a file whose AAC timestamps
+  jumped 12 ms ahead every 6.4 s had its sound 588 ms early after 317 s, on direct AVPlayer and the loopback alike.
+  The producer now writes a silent frame whenever the timestamps have run a whole frame ahead of the decoded sound
+  (AAC-LC and AC-3, VOD only), so the offset stays within one frame. See
+  [Formats › Audio timestamps that step ahead](docs/formats.md#audio-timestamps-that-step-ahead). From upstream 7.83.0. Without upstream's damaged-stretch handling (PR #1175) the ledger also fills a hole of 0.25 s or more in Matroska.
+
 - **An HD SDR stream that tags BT.709 but no transfer no longer plays too bright on the native route (AE#1263, reported by @raleesound).**
   x264 Blu-ray encodes often declare BT.709 primaries and matrix and leave the transfer out. The init segment
   carried no curve, AVPlayer chose its own, and QuickTime drew the same frame at median luma 117 instead of 105,
