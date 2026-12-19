@@ -18,9 +18,13 @@ import AetherLibswresample
 /// `BinauralRenderer` turns it into the stereo the graph and the output carry. It needs the graph,
 /// whose float input it feeds: without one the resampler folds to stereo as it always did.
 ///
-/// The six-track fold (`AudioShaping.sixTrackFoldStreams`) and the mono centre
+/// The six-track fold (`AudioShaping.sixTrackFoldStreams`) and the mono centre of a 1.0 source
 /// (`AudioShaping.monoCentreStreams`) are only matrices: `applyMatrix` hands `SixTrackFold`'s or
-/// `MonoCentre`'s coefficients to the resampler, and the graph after it is the usual one.
+/// `MonoCentre`'s coefficients to the resampler, and the graph after it is the usual one. A listed front-pair
+/// (dual-mono 2.0) source goes through `MonoCentreAligner` instead, like the matrix surround decode below: the
+/// resampler writes the source's stereo, the aligner lines up a late left or right channel and sums the two
+/// into the centre of the 5.1, from the stream's starting value (`AudioShaping.matrixAlignmentMicroseconds`).
+/// Without a graph the matrix centres it unaligned.
 ///
 /// The matrix surround decode (`AudioShaping.matrixSurroundStreams`) sits in the same place the other
 /// way round: the resampler writes the source's stereo, `MatrixSurroundDecoder` turns it into the 5.1
@@ -53,6 +57,9 @@ final class AudioShapingStage {
     private(set) var matrixDecoder: MatrixSurroundDecoder?
     /// The ES matrix decoder for a listed 5.1 source going out as 7.1; nil otherwise.
     private(set) var esDecoder: EsMatrixDecoder?
+    /// The mono centre's aligner for a listed front-pair source going out as 5.1; nil otherwise (a 1.0
+    /// source, or no graph: `MonoCentre`'s matrix centres it then).
+    private(set) var monoAligner: MonoCentreAligner?
     /// Whether the log already said a listed ES source is no 5.1, so a format change does not repeat it.
     private var esLayoutRefusalLogged = false
 
@@ -70,7 +77,7 @@ final class AudioShapingStage {
 
     /// The layout the owner's resampler writes for a source of `source` shaped into `output`: the
     /// source's own speakers when they go binaural or through the ES matrix decode, the stereo the matrix
-    /// surround decode takes, otherwise `output`. A source whose channels name no speaker the mixer knows
+    /// surround decode and the mono centre's aligner take, otherwise `output`. A source whose channels name no speaker the mixer knows
     /// is folded to 7.1 first. Only a renderer or a decoder built for that source gives anything but
     /// `output`, so an owner may call this whether or not it shapes, and a mixer that refused the bed
     /// means a plain fold. Call it after `configure`, which builds the renderer and the decoders.
@@ -85,6 +92,11 @@ final class AudioShapingStage {
         if let decoder = esDecoder, Self.decodesEsMatrix(shaping: shaping, source: source, output: output),
            Self.esLayout(source: source, output: output) == decoder.layout {
             Self.resolve(source, into: &layout)
+            return
+        }
+        if let aligner = monoAligner, aligner.layout == Self.monoAlignerLayout(shaping: shaping, source: source, output: output) {
+            av_channel_layout_uninit(&layout)
+            av_channel_layout_default(&layout, 2)
             return
         }
         wantedBed(source: source, output: output, into: &layout)
@@ -214,12 +226,15 @@ final class AudioShapingStage {
     }
 
     /// The decoder's held samples into `graph`, for a drain: what is in its overlap-add belongs to
-    /// the format it was built for. The ES matrix decoder's too.
+    /// the format it was built for. The ES matrix decoder's and the mono centre's aligner's too.
     private func drainMatrixDecoder(into graph: AudioShapingGraph, emit: Emit) {
         matrixDecoder?.drain { out, count, pts in
             graph.process(out, frames: count, pts: pts, emit: emit)
         }
         esDecoder?.drain { out, count, pts in
+            graph.process(out, frames: count, pts: pts, emit: emit)
+        }
+        monoAligner?.drain { out, count, pts in
             graph.process(out, frames: count, pts: pts, emit: emit)
         }
     }
@@ -304,17 +319,58 @@ final class AudioShapingStage {
                        category: .session)
     }
 
+    /// Where the mono centre's aligner puts the centre for a source going into `output`: the source listed
+    /// (`AudioShaping.centresMono`), the front pair, into the 5.1 the owner sized for it with a front centre.
+    /// nil otherwise, a 1.0 source included: `MonoCentre`'s matrix centres that.
+    static func monoAlignerLayout(shaping: AudioShaping, source: UnsafePointer<AVChannelLayout>,
+                                  output: UnsafePointer<AVChannelLayout>) -> MonoCentreAligner.Layout? {
+        guard shaping.centresMono(forSourceChannels: source.pointee.nb_channels), source.pointee.nb_channels == 2,
+              output.pointee.nb_channels == AudioShaping.monoCentredChannels else { return nil }
+        var input = AVChannelLayout(), out = AVChannelLayout()
+        defer { av_channel_layout_uninit(&input); av_channel_layout_uninit(&out) }
+        resolve(source, into: &input)
+        resolve(output, into: &out)
+        return MonoCentreAligner.layout(source: AudioShapingMatrix.channels(of: &input),
+                                        output: AudioShapingMatrix.channels(of: &out))
+    }
+
+    /// Builds, keeps or drops the mono centre's aligner so it matches the source and output now configured.
+    /// An aligner a format change drained takes input again from here.
+    private func syncMonoAligner(sampleRate rate: Int32, source: UnsafePointer<AVChannelLayout>,
+                                 output: UnsafePointer<AVChannelLayout>) {
+        guard graph != nil, let layout = Self.monoAlignerLayout(shaping: shaping, source: source, output: output) else {
+            if monoAligner != nil {
+                monoAligner = nil
+                EngineLog.emit("[AudioShaping] mono centre alignment off for this source", category: .session)
+            }
+            return
+        }
+        if let current = monoAligner, current.sampleRate == Int(rate), current.layout == layout {
+            if current.hasEnded { current.reset() }
+            return
+        }
+        monoAligner = MonoCentreAligner(sampleRate: Int(rate), layout: layout,
+                                        alignmentStartMicroseconds: shaping.matrixAlignmentStartMicroseconds)
+        EngineLog.emit("[AudioShaping] mono centre: 2ch to the centre speaker, \(layout.channels)ch out at \(rate) Hz"
+                       + (monoAligner.map { ", \($0.latency) samples of STFT latency taken back out, "
+                          + "a late left or right channel lined up" }
+                          ?? ", the aligner refused the rate; the matrix centres it unaligned"),
+                       category: .session)
+    }
+
     /// The loudness target's gain in force, in dB; nil without a target or a graph.
     var loudnessGainDB: Double? { graph?.loudnessGainDB }
 
-    /// Hands the shaping matrix to an allocated, not yet initialized resampler.
+    /// Hands the shaping matrix to an allocated, not yet initialized resampler. A source the mono centre's
+    /// aligner takes gets no `MonoCentre` matrix: the resampler writes its stereo for the aligner.
     @discardableResult
     func applyMatrix(to swr: OpaquePointer, input: UnsafePointer<AVChannelLayout>,
                      output: UnsafePointer<AVChannelLayout>) -> Bool {
-        AudioShapingMatrix.apply(to: swr, input: input, output: output,
-                                 dialogueGain: shaping.dialogueGain, lfeMixLevel: shaping.lfeMixLevel,
-                                 foldsSixTrack: shaping.foldsSixTrack(forSourceChannels: input.pointee.nb_channels),
-                                 centresMono: shaping.centresMono(forSourceChannels: input.pointee.nb_channels))
+        let aligned = monoAligner != nil && output.pointee.nb_channels == 2 && input.pointee.nb_channels == 2
+        return AudioShapingMatrix.apply(to: swr, input: input, output: output,
+                                        dialogueGain: shaping.dialogueGain, lfeMixLevel: shaping.lfeMixLevel,
+                                        foldsSixTrack: shaping.foldsSixTrack(forSourceChannels: input.pointee.nb_channels),
+                                        centresMono: !aligned && shaping.centresMono(forSourceChannels: input.pointee.nb_channels))
     }
 
     /// Whether `configure` with these parameters would replace the graph: the rate, the output
@@ -352,6 +408,7 @@ final class AudioShapingStage {
             syncRenderer(sampleRate: sampleRate, source: sourceLayout, output: &outputLayout)
             syncMatrixDecoder(sampleRate: sampleRate, source: sourceLayout, output: &outputLayout)
             syncEsDecoder(sampleRate: sampleRate, source: sourceLayout, output: &outputLayout)
+            syncMonoAligner(sampleRate: sampleRate, source: sourceLayout, output: &outputLayout)
         }
         if let old = graph {
             guard rebuildNeeded(sampleRate: newRate, outputLayout: newLayout, sourceLayout: sourceLayout) else { return true }
@@ -398,6 +455,12 @@ final class AudioShapingStage {
             }
             return
         }
+        if let aligner = monoAligner, channels == 2, Int(outputLayout.nb_channels) == aligner.layout.channels {
+            aligner.process(samples, frames: frames, pts: pts) { out, count, alignedPTS in
+                graph.process(out, frames: count, pts: alignedPTS, emit: emit)
+            }
+            return
+        }
         guard let renderer, channels == renderer.inputChannels, channels != Int(outputLayout.nb_channels) else {
             if channels != Int(outputLayout.nb_channels) {
                 if !mismatchLogged {
@@ -427,5 +490,6 @@ final class AudioShapingStage {
         renderer?.reset()
         matrixDecoder?.reset()
         esDecoder?.reset()
+        monoAligner?.reset()
     }
 }

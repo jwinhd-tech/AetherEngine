@@ -44,6 +44,11 @@ the public-API contract.
   the delay from its own spectra and turns each frame back into line before it steers, in its first 1.5 to
   3 s; a track in time comes out bit for bit as before, and a seek keeps the delay. `AudioShaping` takes a
   starting value per stream (`matrixAlignmentMicroseconds`), and the log names the delay it finds.
+- **The mono centre lines up a late left or right channel too (`MonoCentreAligner`).** A dual-mono 2.0 track
+  whose channels are a few samples apart was summed half a cycle apart at fs / (2 x delay), a notch in the
+  centre at 8 kHz for 3 samples at 48 kHz. A listed front-pair track now goes through the matrix decode's STFT
+  and `ChannelAlignmentTracker` before the sum, in place of the matrix; a track in time comes out bit for bit as
+  the matrix's sum, a 1.0 track keeps the matrix, and `matrixAlignmentMicroseconds` is its starting value too.
 - **Untagged SD shows as BT.601 (branch `exact-heights`).** A picture narrower than 1280 and no taller
   than 576 lines that declares neither primaries nor matrix was shown as BT.709, the HD reading. It now
   gets the BT.601 matrix with SMPTE-C (up to 486 lines) or EBU primaries, as DVDs are made, on both routes:

@@ -559,6 +559,11 @@ final class DocumentedConstantsTests: XCTestCase {
         XCTAssertEqual(AudioShaping.monoCentredChannels, 6)
         assertDocumented("| 2.0 | Half of left plus half of right | Silent |", docs)
         assertDocumented("| 1.0 | The one channel, at its own level | Silent |", docs)
+        // The channel alignment of a 2.0 track: the matrix decode's STFT and tracker, its latency taken back out.
+        XCTAssertEqual(MonoCentreAligner(sampleRate: 48_000)?.latency, 1536)
+        XCTAssertEqual(MonoCentreAligner(sampleRate: 48_000)?.fftSize, MatrixSurroundDecoder.fftSize(sampleRate: 48_000))
+        assertDocumented("the STFT latency (1536 samples at 48 kHz) is taken back out", docs)
+        assertDocumented("a notch at 8 kHz for 3 samples at 48 kHz, 16 kHz for 1.5", docs)
     }
 
     // MARK: - ES matrix decode

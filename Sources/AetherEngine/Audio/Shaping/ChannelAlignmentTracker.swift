@@ -1,7 +1,8 @@
 import Foundation
 
 /// Lines up the two channels of a matrixed stereo track whose left and right are a few samples
-/// apart, before `MatrixSurroundDecoder` steers it.
+/// apart, before `MatrixSurroundDecoder` steers it. `MonoCentreAligner` runs it the same way on a dual-mono
+/// 2.0 track before it sums the two channels into the centre.
 ///
 /// **Why.** A playback head's azimuth error in a film's transfer leaves one channel a few samples late
 /// (Raise the Red Lantern's left 5.1 samples, To Live and Die in L.A.'s left 3.4, Braindead's right 2.9,
@@ -38,9 +39,10 @@ import Foundation
 ///
 /// **Seeks.** The decoder's `reset()` keeps the tracker: its averages and its delay belong to the track,
 /// so a seek does not learn the delay again. A new decoder (a new track, a new format) starts from
-/// scratch, or from the host's starting value (`AudioShaping.matrixAlignmentMicroseconds`).
+/// scratch, or from the host's starting value (`AudioShaping.matrixAlignmentMicroseconds`). The same holds
+/// for the mono centre's aligner.
 ///
-/// Not thread safe: the decoder that owns it serialises every call.
+/// Not thread safe: the decoder or aligner that owns it serialises every call.
 final class ChannelAlignmentTracker {
 
     /// The rate the sample counts below are given at.

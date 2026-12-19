@@ -1067,8 +1067,21 @@ The window is 2048 points at 48 kHz (4096 at 96 kHz, 8192 above 100 kHz), so abo
 
 - **Unity gain.** The centre carries the mono master at the level it was recorded at. Half of each side never sums past the louder side, so nothing clips. The shaping limiter (-1 dBFS) still runs and touches only peaks above -1 dBFS.
 - One speaker playing the sound has about 3 dB less acoustic power than two speakers playing it, so the centre alone sounds a little quieter than the pair did.
-- Half and half rather than one side alone, so a dual-mono transfer whose sides differ slightly (noise, a small delay) keeps both.
+- Half and half rather than one side alone, so a dual-mono transfer whose sides differ slightly (noise) keeps both.
 - On the loopback the 5.1 leaves through the bridge like any shaped source: FLAC in `.lossless`, E-AC-3 in `.surroundCompat`. On the software host it leaves as 6-channel PCM, and the route is negotiated for 6 (`ownSourceChannels`).
+
+**Channel alignment (`MonoCentreAligner`).** A 2.0 track whose channels are a few samples apart (a playback head's azimuth error, the fault the matrix decode lines up) sums them half a cycle apart at fs / (2 x delay), and the sound cancels there: a notch at 8 kHz for 3 samples at 48 kHz, 16 kHz for 1.5. The mono centre of a listed front-pair source lines the two channels up before it sums them.
+
+- **Where.** In `AudioShapingStage`, like the matrix surround decode: the resampler writes the source's stereo and `MonoCentreAligner` writes the 5.1. A 1.0 source has one channel and keeps `MonoCentre`'s matrix, and so does a session whose shaping graph could not be built.
+- **How.** The matrix decode's STFT (2048 points at 48 kHz, 75% overlap) and its `ChannelAlignmentTracker`, with the same rules: the delay read from the 1 to 8 kHz cross-spectrum, three agreeing readings for a target, 0 under 0.5 samples, a slew of 16 samples a second. Each frame's centre is half of left turned forward plus half of right turned back by half the delay each.
+- **In time, bit for bit.** A hop built only from frames with no delay applied is the plain time-domain sum, `0.5 * left + 0.5 * right`, the matrix's own arithmetic. A track in time leaves exactly as the matrix played it.
+- **The same contract as the decode.** Output sample k is input sample k: the STFT latency (1536 samples at 48 kHz) is taken back out. A seek keeps the delay. A new track or format starts from the host's value for the stream, `AudioShaping.matrixAlignmentMicroseconds`, the same starting values as the matrix decode.
+- **The log** names what was found, worded like the decode's: `[AudioShaping] mono centre: left channel 70.6 µs late (3.39 samples at 48000 Hz), lining it up`, `... to start, the host's value`, `[AudioShaping] mono centre: left and right in time`.
+
+**Measured** (2026-12-19, see [measurements › Mono centre channel alignment](measurements.md#mono-centre-channel-alignment-2026-12-19)):
+
+- Six films' dual-mono tracks, 30 s each, came out bit for bit as the plain sum. With one channel delayed by 3.0 or 1.7 samples, the delay was found exactly in about 1.5 s, and 6.5 to 9.5 kHz (or 12 to 16 kHz) came back within 0.02 dB of the track in time, against 12 to 17 dB lost by the plain sum.
+- About 1% of one core at 48 kHz.
 
 ### ES matrix decode
 

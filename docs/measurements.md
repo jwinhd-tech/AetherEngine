@@ -929,6 +929,23 @@ There is no other tick budget (#941 round 3). Ticks once ran on wall time and ex
 - **Synthetic.** A centre sound 3.0 or 1.7 samples late is lined up within 0.1 sample by 1.5 s, the surround's share of 4.5 to 6.5 kHz 70% and 11% as is, 0.4% lined up. Out-of-phase noise (white, or 3 to 7 kHz) and a spaced pair of eight sources at up to 20 samples set no target. A 62.5 µs delay reads 62.5 µs at 44.1, 48 and 96 kHz.
 - **Cost.** 30 s at 48 kHz on one core of a 2.3 GHz Xeon: the decode alone 0.63 s, with a delay applied 0.80 s, in time 0.73 s, so 0.3% to 0.6% of a core on top. Most of it is the phase turn of each bin while a delay is applied.
 
+### Mono centre channel alignment (2026-12-19)
+
+`MonoCentreAligner` runs the matrix decode's `ChannelAlignmentTracker` on a dual-mono track before the centre sum.
+
+- **A library first.** A host's library (poob's, 3,191 films) was measured before it was built: the 270 films whose default track is a 2.0 named mono, and the first and middle episode of each of the 29 TV seasons whose default is (56 episodes, 14 shows), three 10 to 20 s spots each, the 1 to 8 kHz lag between left and right. None was a sample or more out of time: of 797 film spots the largest read 0.65 samples (A Moment of Innocence; its other two 0.05 or less) and every other one under 0.25, the 1 to 8 kHz correlation 0.83 or more; the 168 TV spots read 0.01 samples or less. A dual-mono name from a scan that asks the side to be 38 dB below the mid in every window already rules out more than about 0.4 samples, so a late channel would come with a name a release group gave.
+- **Real tracks, as they are** (30 s windows of 12 Angry Men, The African Queen, Airplane! at 44.1 kHz, Alice in Wonderland, All Quiet on the Western Front, Manos: The Hands of Fate): every centre sample equal to `0.5 * left + 0.5 * right`, every other channel 0, no delay applied.
+- **The same tracks with one channel delayed** (a phase-shift fractional delay in double precision, then Float32):
+
+| Delay | Found | Settled after | Plain sum in the notch band | Lined up | Lined up against the ideal |
+| --- | --- | --- | --- | --- | --- |
+| Left 3.0 samples | +3.000 (+3.05 at 44.1 kHz) | 1.5 to 1.7 s | -12.3 to -14.3 dB (6.5 to 9.5 kHz) | -0.00 to +0.00 dB | -55 to -98 dB |
+| Right 1.7 samples | -1.700 (-1.65 at 44.1 kHz) | 1.5 to 1.6 s | -15.7 to -17.5 dB (12 to 16 kHz) | -0.00 to +0.02 dB | -59 to -105 dB |
+
+  The ideal is the in-time sum delayed by half the offset, read after the first 5 s.
+- **Synthetic** (noise with its own hiss in each channel 20 dB down): 3.0 and -1.7 samples found within 0.1 sample by 2 s, 7 to 9 kHz back within 1 dB; a reel that goes from in time to 3 samples late followed within 3 s; a seek keeps the delay; 62.5 µs reads 62.5 µs at 44.1 and 96 kHz; an offset of 0.3 samples left alone, bit for bit.
+- **Cost.** 30 s at 48 kHz in 0.27 to 0.32 s on one core of a 2.3 GHz Xeon, about 100 times real time: one FFT each way per 512-sample hop and the tracker's readings.
+
 ### ES matrix decode (2026-12-18)
 
 `EsMatrixDecoder` runs `MatrixSurroundDecoder` with no surround band on a 5.1's surround pair. Synthetic 5.1 at 48 kHz, sines at a quarter of full scale, fed in chunks of 1 to 4,000 frames:

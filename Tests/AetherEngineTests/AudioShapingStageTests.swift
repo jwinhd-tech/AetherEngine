@@ -108,6 +108,29 @@ struct AudioShapingStageTests {
         #expect(abs((stage.loudnessGainDB ?? -1) - before) < 0.01)
     }
 
+    @Test("a listed dual-mono stereo source goes through the mono centre's aligner, a listed 1.0 source through the matrix")
+    func monoCentreAlignerTakesTheFrontPair() throws {
+        var mono = layout(1), stereo = layout(2), surround = layout(6), written = AVChannelLayout()
+        defer { for case var l in [mono, stereo, surround, written] { av_channel_layout_uninit(&l) } }
+        let shaping = AudioShaping(monoCentreStreams: [1]).resolved(forStream: 1)
+        #expect(AudioShapingStage.monoAlignerLayout(shaping: shaping, source: &stereo, output: &surround) == .fivePointOne)
+        #expect(AudioShapingStage.monoAlignerLayout(shaping: shaping, source: &mono, output: &surround) == nil)
+        #expect(AudioShapingStage.monoAlignerLayout(shaping: AudioShaping(monoCentreStreams: [1]).resolved(forStream: 2),
+                                                    source: &stereo, output: &surround) == nil, "an unlisted stream")
+
+        let stage = AudioShapingStage(shaping: shaping, outputFormat: AV_SAMPLE_FMT_FLT)
+        #expect(stage.configure(sampleRate: Self.rate, outputLayout: &surround, sourceLayout: &stereo, emit: nil))
+        #expect(stage.monoAligner != nil)
+        stage.resamplerLayout(source: &stereo, output: &surround, into: &written)
+        #expect(av_channel_layout_compare(&written, &stereo) == 0, "the resampler writes the stereo the aligner sums")
+
+        let one = AudioShapingStage(shaping: shaping, outputFormat: AV_SAMPLE_FMT_FLT)
+        #expect(one.configure(sampleRate: Self.rate, outputLayout: &surround, sourceLayout: &mono, emit: nil))
+        #expect(one.monoAligner == nil)
+        one.resamplerLayout(source: &mono, output: &surround, into: &written)
+        #expect(av_channel_layout_compare(&written, &surround) == 0, "a 1.0 is centred by the matrix, into the 5.1")
+    }
+
     @Test("the front-centre helper: mono and stereo have none, 5.1 has index 2, a bare count reads the default order")
     func centreHelper() throws {
         var mono = layout(1), stereo = layout(2), surround = layout(6)

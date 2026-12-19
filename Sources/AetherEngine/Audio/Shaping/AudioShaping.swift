@@ -15,8 +15,9 @@ import Foundation
 /// dialogue lift and the dynamics are libavfilter's `dialoguenhance`, `acompressor` and `alimiter`
 /// (`AudioShapingGraph`). The matrix surround decode (`matrixSurroundStreams`) is
 /// `MatrixSurroundDecoder`, between the two, and so is the ES matrix decode (`esMatrixStreams`,
-/// `EsMatrixDecoder`). The 70mm six-track fold (`sixTrackFoldStreams`) and the mono centre
-/// (`monoCentreStreams`) are matrices of their own (`SixTrackFold`, `MonoCentre`) in the resampler's place.
+/// `EsMatrixDecoder`). The 70mm six-track fold (`sixTrackFoldStreams`) and the mono centre of a 1.0 track
+/// (`monoCentreStreams`) are matrices of their own (`SixTrackFold`, `MonoCentre`) in the resampler's place; a
+/// dual-mono 2.0 track's mono centre is `MonoCentreAligner`, between the two like the decoders.
 public struct AudioShaping: Sendable, Equatable, Hashable {
 
     /// Upper bound on the channels the session outputs; nil keeps the source's (today's behaviour).
@@ -77,16 +78,18 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
     /// source is on the host's list. The host-facing value never sets it.
     var decodesMatrix = false
 
-    /// Where the decode of a listed matrixed track (`matrixSurroundStreams`) starts its channel alignment,
-    /// by container stream index: the delay between the track's left and right channels in microseconds,
-    /// positive when the left channel is late. The decoder lines a late channel up by itself
-    /// (`ChannelAlignmentTracker`), in its first 2 to 3 s; a host that remembers the delay the log reported
-    /// for a title passes it back here, so the next session starts lined up. Brought into
-    /// `matrixAlignmentRangeMicroseconds`; a stream that is not listed, or a value under 10 µs, starts in
-    /// time. Changing only this does not rebuild a running session: its decoder keeps what it found.
+    /// Where the channel alignment of a listed matrixed track (`matrixSurroundStreams`) or a listed dual-mono
+    /// 2.0 track (`monoCentreStreams`) starts, by container stream index: the delay between the track's left
+    /// and right channels in microseconds, positive when the left channel is late. The matrix decode and the
+    /// mono centre line a late channel up by themselves (`ChannelAlignmentTracker`), in their first 2 to 3 s;
+    /// a host that remembers the delay the log reported for a title passes it back here, so the next session
+    /// starts lined up. Brought into `matrixAlignmentRangeMicroseconds`; a stream on neither list, or a value
+    /// under 10 µs, starts in time. Changing only this does not rebuild a running session: its decode or its
+    /// mono centre keeps what it found.
     public var matrixAlignmentMicroseconds: [Int: Double]
 
-    /// Set by `resolved(forStream:)` like `decodesMatrix`: the starting value for that source.
+    /// Set by `resolved(forStream:)` like `decodesMatrix`: the starting value for that source, when it is
+    /// decoded from its matrix or centred as mono.
     var matrixAlignmentStartMicroseconds: Double?
 
     /// Container stream indices (`TrackInfo.id`) of 70mm six-track tracks whose left-centre and
@@ -116,6 +119,12 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
     /// are (from the track's title). A listed track that is not mono or the front pair, a track also on
     /// `matrixSurroundStreams` (the decode wins), or a session with a `maxChannels` cap below 6 or
     /// `binaural`, plays as it would unlisted.
+    ///
+    /// A dual-mono 2.0 track whose channels are a few samples apart (a playback head's azimuth error) would
+    /// cancel in the sum where they are half a cycle apart, a notch at fs / (2 x delay). Its two channels
+    /// are lined up first (`MonoCentreAligner`, with the matrix decode's `ChannelAlignmentTracker`), from
+    /// the stream's starting value in `matrixAlignmentMicroseconds`; a track in time comes out bit for bit
+    /// as the plain sum.
     public var monoCentreStreams: Set<Int>
 
     /// Set by `resolved(forStream:)` like `decodesMatrix`: whether the source is on the mono list and not
@@ -301,19 +310,19 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
     }
 
     /// This value as the pipeline for the source at container stream `index` applies it: the matrix
-    /// surround decode (with that stream's starting channel alignment), the six-track fold, the mono centre
-    /// and the ES matrix decode are on when the host listed that stream. Every pipeline resolves the session's value before asking
+    /// surround decode and the mono centre (with that stream's starting channel alignment), the six-track
+    /// fold and the ES matrix decode are on when the host listed that stream. Every pipeline resolves the session's value before asking
     /// `isActive(forSourceChannels:)`; an unresolved value never decodes a matrix, folds a six-track,
     /// centres mono or decodes ES. A stream on both the matrix and the mono list is decoded, not centred;
     /// one on both the six-track fold and the ES list is folded.
     func resolved(forStream index: Int32?) -> AudioShaping {
         var copy = self
         copy.decodesMatrix = index.map { $0 >= 0 && matrixSurroundStreams.contains(Int($0)) } ?? false
-        copy.matrixAlignmentStartMicroseconds = copy.decodesMatrix
-            ? index.flatMap { matrixAlignmentMicroseconds[Int($0)] } : nil
         copy.foldsSixTrack = index.map { $0 >= 0 && sixTrackFoldStreams.contains(Int($0)) } ?? false
         copy.centresMono = !copy.decodesMatrix
             && (index.map { $0 >= 0 && monoCentreStreams.contains(Int($0)) } ?? false)
+        copy.matrixAlignmentStartMicroseconds = copy.decodesMatrix || copy.centresMono
+            ? index.flatMap { matrixAlignmentMicroseconds[Int($0)] } : nil
         copy.decodesEsMatrix = !copy.foldsSixTrack
             && (index.map { $0 >= 0 && esMatrixStreams.contains(Int($0)) } ?? false)
         return copy

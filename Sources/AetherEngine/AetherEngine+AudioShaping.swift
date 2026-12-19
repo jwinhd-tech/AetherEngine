@@ -19,7 +19,7 @@ extension AetherEngine {
     /// load uses. Passing the value already in force does nothing, and so does going from one
     /// inactive value to another (for example setting `lfeMixDB` with no cap): it is stored, but the
     /// pipeline would be the same, so there is no rebuild. A change to `matrixAlignmentMicroseconds` alone
-    /// is stored the same way: a running matrix decode keeps the delay it has found.
+    /// is stored the same way: a running matrix decode or mono centre keeps the delay it has found.
     ///
     /// **What it costs.** A change rebuilds the session at the playhead (`reloadAtCurrentPosition`):
     /// measured for the delay on the loopback route, about 0.3 s of held picture with the position
@@ -50,8 +50,8 @@ extension AetherEngine {
         // Two values that differ only in where the channel alignment starts build the same pipeline, and
         // a running decode already has its own: the value is for the next pipeline.
         guard next.withoutAlignmentStarts != previous.withoutAlignmentStarts else {
-            EngineLog.emit("[AetherEngine] AE#923: matrix channel alignment starting values stored for the next "
-                           + "pipeline; the running decode keeps the delay it has found", category: .engine)
+            EngineLog.emit("[AetherEngine] AE#923: channel alignment starting values stored for the next "
+                           + "pipeline; the running decode or mono centre keeps the delay it has found", category: .engine)
             return
         }
 

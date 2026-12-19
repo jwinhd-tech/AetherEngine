@@ -19,7 +19,12 @@ import Foundation
 /// half of each side never sums past the louder side, nothing can clip. Two speakers playing the
 /// same sound add about 3 dB of acoustic power, so the centre alone sounds a little quieter than the
 /// pair did. Half and half rather than one side alone, so a dual-mono transfer whose sides differ
-/// slightly (noise, a small delay) keeps both.
+/// slightly (noise) keeps both.
+///
+/// A 2.0 source with a shaping graph does not get this matrix: `MonoCentreAligner` makes the same sum after
+/// lining up a late left or right channel, which the matrix would sum half a cycle apart at
+/// fs / (2 x delay) (a notch at 8 kHz for 3 samples at 48 kHz). A 1.0 source, and a session without a graph,
+/// keep the matrix.
 ///
 /// Channels are FFmpeg's `AVChannel` numbers (libavutil's channel_layout.h), so this file builds without
 /// FFmpeg and its tests run anywhere. `AudioShapingMatrix` reads the layouts and calls it.
