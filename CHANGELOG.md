@@ -46,6 +46,15 @@ the public-API contract.
 
 ### Fixed
 
+- **A seek or resume in the first half second of a segment no longer leaves the clock up to 0.5 s behind
+  the picture (AE#1247).** After an exact seek AVPlayer first reports the loaded range as starting at the seek
+  target, and only later, sometimes never, fills it in down to the segment's start. The placement check took
+  that first range for the segment's position whenever it lay within half a second of it, so
+  `presentationAxisMap` and `sourceTime` ran behind the picture by the distance between the two: 0.18 s for a
+  seek to 99.7 into a segment starting at 99.5, 0.48 s for a seek to 100.0. A resume hit it the same way.
+  The host now records its last seek target, and a range that opens exactly there is not read as a placement.
+  When AVPlayer never fills it in, the composed axis is kept, as for any placement nobody could measure. From upstream 7.80.0.
+
 - **The tvOS display mode check no longer blocks the main thread for seconds after a load (AE#1228,
   reported by @l984-451).** The `[DisplayCriteria] mode check` line read `currentVideoFrameRate` on the main
   actor while the item was still buffering. It now reads only after 1 s of settled playback, off the main
