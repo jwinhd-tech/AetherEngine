@@ -46,6 +46,12 @@ the public-API contract.
 
 ### Fixed
 
+- **The tvOS display mode check no longer blocks the main thread for seconds after a load (AE#1228,
+  reported by @l984-451).** The `[DisplayCriteria] mode check` line read `currentVideoFrameRate` on the main
+  actor while the item was still buffering. It now reads only after 1 s of settled playback, off the main
+  actor, one read per process. See
+  [Architecture › The mode check line](docs/architecture-native.md#shared-outputs-and-the-display-switch). From upstream 7.80.0.
+
 - **Re-encoded audio stays with the picture after a gap in the source (AE#1208, reported with a repro by
   @dlev02).** A TrueHD or DTS-HD MA track goes through the audio bridge, which stamps its output from its own
   sample count. A gap in the source audio (a damaged stretch, packets the decoder rejected) put the sound ahead
