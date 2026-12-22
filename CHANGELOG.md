@@ -58,6 +58,12 @@ the public-API contract.
 
 ### Fixed
 
+- **A title resumed mid-way ends on time (AE#1177).** A session that starts mid-title can open on a keyframe above
+  its start while AVPlayer still places that segment at its advertised time, so AVPlayer's clock runs behind the
+  title's for the rest of the session. Both end checks compared that raw clock with `duration`: a real end looked
+  early, the engine re-seeked into the empty tail and reported `.ended` 20 s late. They now judge on the axis
+  `duration` is on. From upstream 7.79.0.
+
 - **An item that dies right after an audio switch revives where the switch was (AE#1338, found by
   JordanDelorme).** The new item failed before its first frame, read position 0, and every revive reloaded it
   from the beginning of the title. It now takes the position the session was rebuilt for. From upstream 7.85.0.
