@@ -58,6 +58,11 @@ the public-API contract.
 
 ### Fixed
 
+- **Two- and three-line subtitles stored as separate entries read top to bottom.** Some SubRip tracks give each line
+  its own entry with the same timing, top line first. The cue list put a new cue in front of the ones already sharing
+  its start, so a host that stacks them drew the bottom line on top. Cues that start together now keep the source's
+  order on every route, sidecar files and CEA-608 included. From upstream 7.79.0.
+
 - **The silent frames that keep AAC and AC-3 on their timestamps (AE#1262) no longer land with a length of 0.** The
   frame before them still carried the timestamp step in its duration. When a fragment closed after it, the muxer put
   the first silent frame on the next packet's timestamp with duration 0. The decoded sound was the same, but a strict

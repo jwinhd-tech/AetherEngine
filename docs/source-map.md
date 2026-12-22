@@ -535,6 +535,7 @@ Live recording (AE#560): `AetherEngine+Recording.swift` starts it; these files c
 | `ExternalSubtitlePreparationPolicy.swift` | Bounds for opt-in preparation of a downloaded text sidecar. |
 | `PreparedExternalSubtitle.swift` | `prepareExternalSubtitle(...)`: decodes a sidecar ahead of selection into a single-use candidate. |
 | `SubtitleDrainStopReason.swift` | #496: why the overlay drainer and forward prefetcher were torn down, for the log. |
+| `StableStartOrder.swift` | `sortedByStart`: sorts cues by start time with same-start cues kept in the order they were added, the tie broken by position because `sorted` isn't documented as stable. Used by the sidecar decode result and `NativeSubtitleCueStore`'s snapshots, so the `docs/api.md` order promise holds there too. |
 
 Notes:
 
