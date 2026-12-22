@@ -58,6 +58,16 @@ the public-API contract.
 
 ### Fixed
 
+- **A software start decodes during the display mode switch again (AE#800, measured by @cmcpherson274).** Since
+  7.48.0 the software path waited for the panel's mode switch before it read or decoded anything, so the decode from
+  the keyframe up to the start position came after the switch instead of beside it. On 4K AV1 on an Apple TV 4K the
+  first picture came 6.36 s after the start, against 4.26 s on 7.44.0. The host now decodes during the switch and
+  holds what it decodes: the frames for the clock's preroll in the renderer, the audio in the output. Both go out
+  once the audio session is active (AE#1099), so the layer and the audio renderer still get nothing while the panel
+  switches. The device gain is not measured yet. VOD with video only; a live join still starts after the switch. See
+  [Software architecture › Decoding during the play gate](docs/architecture-software.md#decoding-during-the-play-gate-ae800).
+  From upstream 7.83.0.
+
 - **The player no longer freezes for 2 to 5 s right after playback starts while the audio route comes up
   (AE#1287, reported by @l984-451).** The `audioRoute` log lines read `AVAudioSession` on the main actor at
   `readyToPlay`, 2.5 s after the first `.playing`, at a software session's start and on every route change. Those
