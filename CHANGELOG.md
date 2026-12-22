@@ -58,6 +58,11 @@ the public-API contract.
 
 ### Fixed
 
+- **The silent frames that keep AAC and AC-3 on their timestamps (AE#1262) no longer land with a length of 0.** The
+  frame before them still carried the timestamp step in its duration. When a fragment closed after it, the muxer put
+  the first silent frame on the next packet's timestamp with duration 0. The decoded sound was the same, but a strict
+  parser may drop such a sample. The frame now ends where the silence starts. From upstream 7.85.0.
+
 - **A title resumed mid-way ends on time (AE#1177).** A session that starts mid-title can open on a keyframe above
   its start while AVPlayer still places that segment at its advertised time, so AVPlayer's clock runs behind the
   title's for the rest of the session. Both end checks compared that raw clock with `duration`: a real end looked
