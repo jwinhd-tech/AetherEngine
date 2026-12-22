@@ -58,6 +58,10 @@ the public-API contract.
 
 ### Fixed
 
+- **An item that dies right after an audio switch revives where the switch was (AE#1338, found by
+  JordanDelorme).** The new item failed before its first frame, read position 0, and every revive reloaded it
+  from the beginning of the title. It now takes the position the session was rebuilt for. From upstream 7.85.0.
+
 - **An SDR film on the software route is no longer drawn darker than on the native route (fixed by
   zw8rdzmzv6-ctrl in PR #1314).** The frames libavcodec decodes went to the display layer with their colour tags but
   no colour space, which VideoToolbox's own frames carry. macOS draws a BT.709 frame without one with a darker curve:
